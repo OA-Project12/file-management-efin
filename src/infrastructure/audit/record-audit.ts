@@ -18,11 +18,8 @@ export type AuditEvent = {
     details?: Record<string, string | number | boolean | null>;
 };
 
-export async function recordAudit(app: AuthenticatedApplication, event: AuditEvent, client?: PoolClient): Promise<void> {
-    const sql = `insert into filesvc.audit_log
-    (tenant_id, application_id, actor_kind, actor_id, action, outcome, resource_type, resource_id, request_id, details)
-    values ($1, $2, $3, $4, $5, $6, $7, $8::uuid, $9, $10::jsonb)`;
-    const values = [
+export function auditInsertValues(app: AuthenticatedApplication, event: AuditEvent) {
+    return [
         app.tenantId,
         app.applicationId,
         app.userId ? "user" : "api_key",
@@ -34,6 +31,13 @@ export async function recordAudit(app: AuthenticatedApplication, event: AuditEve
         event.requestId ?? auditRequestContext.getStore() ?? randomUUID(),
         JSON.stringify(validateAuditDetails(event.details ?? {})),
     ];
+}
+
+export async function recordAudit(app: AuthenticatedApplication, event: AuditEvent, client?: PoolClient): Promise<void> {
+    const sql = `insert into filesvc.audit_log
+    (tenant_id, application_id, actor_kind, actor_id, action, outcome, resource_type, resource_id, request_id, details)
+    values ($1, $2, $3, $4, $5, $6, $7, $8::uuid, $9, $10::jsonb)`;
+    const values = auditInsertValues(app, event);
     await (client ?? getDatabasePool()).query(sql, values);
 }
 

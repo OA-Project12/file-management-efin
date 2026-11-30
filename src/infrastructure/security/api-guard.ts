@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { connection } from "next/server";
 import { authenticateApplicationKey, getUserSessionDenial } from "@/infrastructure/auth/application-key-authenticator";
 import { auditRequestContext } from "@/infrastructure/audit/record-audit";
+import { measureServerTiming } from "@/infrastructure/http/server-timing";
 import { consume, clientAddress, policyFor } from "./rate-limit.mjs";
 import { readBoundedBody, SecurityError } from "./request-body.mjs";
 import { logger, securityWarning } from "./logger.mjs";
@@ -15,7 +16,7 @@ export function securityRoute<Args extends unknown[]>(handler: (request: Request
         return auditRequestContext.run(requestId, async () => {
             let stage = "rate_limit_ip";
             try {
-                await consume(`ip:${clientAddress(request)}`, [["ip", 1]], requestId);
+                await measureServerTiming("redis_ip", () => consume(`ip:${clientAddress(request)}`, [["ip", 1]], requestId));
                 stage = "read_body";
                 const { bytes, value } = await readBoundedBody(request);
                 stage = "rebuild_request";
@@ -31,7 +32,7 @@ export function securityRoute<Args extends unknown[]>(handler: (request: Request
                               signal: request.signal,
                           });
                 stage = "authenticate";
-                const app = await authenticateApplicationKey(secured);
+                const app = await measureServerTiming("auth", () => authenticateApplicationKey(secured));
                 if (app) {
                     const path = new URL(request.url).pathname;
                     const policy = policyFor(path, request.method);
@@ -48,11 +49,11 @@ export function securityRoute<Args extends unknown[]>(handler: (request: Request
                         charges.push([policy, cost]);
                     }
                     stage = "rate_limit_identity";
-                    await consume(
+                    await measureServerTiming("redis_identity", () => consume(
                         `${app.tenantId}:${app.applicationId}:${app.userId ? `user:${app.userId}` : `key:${app.keyId}`}`,
                         charges,
                         requestId,
-                    );
+                    ));
                 }
                 stage = "handle_request";
                 const response = await handler(secured, ...args);

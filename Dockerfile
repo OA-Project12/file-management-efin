@@ -42,6 +42,7 @@ COPY --chown=node:node \
     scripts/worker-storage.mjs \
     scripts/process-malware-scans.mjs \
     scripts/malware-scan-jobs.mjs \
+    scripts/scan-diagnostics.mjs \
     scripts/scan-storage.mjs \
     scripts/clamd-client.mjs \
     ./scripts/

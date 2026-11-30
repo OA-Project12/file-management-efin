@@ -3,6 +3,7 @@ import type { PoolClient } from "pg";
 import type { AuthenticatedApplication } from "@/application/auth/authenticated-application";
 import { quotaBytes, StorageQuotaError, type UploadQuotaRejection } from "@/domain/storage/department-quota";
 import { recordAudit } from "@/infrastructure/audit/record-audit";
+import { measureServerTiming } from "@/infrastructure/http/server-timing";
 
 type ObjectInput = {
     fileId: string;
@@ -61,9 +62,9 @@ async function allocation(client: PoolClient, app: AuthenticatedApplication, inp
 export async function reserveStorage(client: PoolClient, app: AuthenticatedApplication, input: ObjectInput) {
     const amount = quotaBytes(String(input.expectedBytes));
     if (amount === BigInt(0)) throw new StorageQuotaError("invalid_quota_bytes");
-    const dept = await department(client, app, input.fileId);
-    const quota = await lockQuota(client, app, dept);
-    const existing = await allocation(client, app, input);
+    const dept = await measureServerTiming("db_quota_allocation", () => department(client, app, input.fileId));
+    const quota = await measureServerTiming("db_quota_lock", () => lockQuota(client, app, dept));
+    const existing = await measureServerTiming("db_quota_allocation", () => allocation(client, app, input));
     if (existing) {
         if (
             existing.file_id !== input.fileId ||
@@ -79,7 +80,7 @@ export async function reserveStorage(client: PoolClient, app: AuthenticatedAppli
     // Unlimited/uninitialized departments collect partial accounting until backfill.
     if (quota.limit_bytes !== null && BigInt(quota.used_bytes) + BigInt(quota.reserved_bytes) + amount > BigInt(quota.limit_bytes))
         throw new StorageQuotaError("department_quota_exceeded");
-    await client.query(
+    await measureServerTiming("db_quota_write", () => client.query(
         `insert into filesvc.storage_allocations
          (tenant_id,application_id,department_id,file_id,version_id,kind,bucket_id,object_key,reserved_bytes,expires_at)
          values ($1,$2,$3,$4,$5,$6,$7,$8,$9::bigint,$10)`,
@@ -95,13 +96,13 @@ export async function reserveStorage(client: PoolClient, app: AuthenticatedAppli
             amount.toString(),
             input.expiresAt,
         ],
-    );
-    await client.query(
+    ));
+    await measureServerTiming("db_quota_write", () => client.query(
         `update filesvc.department_storage_quotas set reserved_bytes=reserved_bytes+$4::bigint,
       revision=revision+1,updated_at=now() where tenant_id=$1 and application_id=$2 and department_id=$3`,
         [app.tenantId, app.applicationId, dept, amount.toString()],
-    );
-    await recordAudit(
+    ));
+    await measureServerTiming("db_quota_audit", () => recordAudit(
         app,
         {
             action: "storage.quota_reserved",
@@ -111,7 +112,7 @@ export async function reserveStorage(client: PoolClient, app: AuthenticatedAppli
             details: { departmentId: dept, bytes: amount.toString(), versionId: input.versionId ?? null, kind: input.kind },
         },
         client,
-    );
+    ));
 }
 
 export async function settleStorage(
@@ -122,17 +123,18 @@ export async function settleStorage(
     forcePending = false,
 ): Promise<UploadQuotaRejection | null> {
     const actual = quotaBytes(String(actualBytes));
-    let entry = await allocation(client, app, input);
+    let entry = await measureServerTiming("db_quota_allocation", () => allocation(client, app, input));
     if (!entry) {
         // Older still-pending intents can be adopted while accounting remains uninitialized.
-        const dept = await department(client, app, input.fileId);
-        const quota = await lockQuota(client, app, dept);
+        const dept = await measureServerTiming("db_quota_allocation", () => department(client, app, input.fileId));
+        const quota = await measureServerTiming("db_quota_lock", () => lockQuota(client, app, dept));
         if (quota.initialized_at) throw new StorageQuotaError("quota_allocation_missing");
         await reserveStorage(client, app, input);
-        entry = await allocation(client, app, input);
+        entry = await measureServerTiming("db_quota_allocation", () => allocation(client, app, input));
     }
     if (!entry || entry.file_id !== input.fileId) throw new StorageQuotaError("quota_allocation_missing");
-    const quota = await lockQuota(client, app, entry.department_id);
+    const { id, department_id: departmentId } = entry;
+    const quota = await measureServerTiming("db_quota_lock", () => lockQuota(client, app, departmentId));
     if (entry.state === "stored") {
         if (BigInt(entry.charged_bytes) !== actual) throw new StorageQuotaError("quota_allocation_conflict");
         return null;
@@ -150,28 +152,28 @@ export async function settleStorage(
           ? "department_quota_exceeded"
           : null;
     const pending = forcePending || rejected !== null;
-    await client.query(
+    await measureServerTiming("db_quota_write", () => client.query(
         `update filesvc.storage_allocations set state=$2,reserved_bytes=0,charged_bytes=$3::bigint,
       object_size_bytes=$3::bigint,version_id=coalesce(version_id,$4::uuid),updated_at=now() where id=$1`,
-        [entry.id, pending ? "release_pending" : "stored", actual.toString(), input.versionId ?? null],
-    );
-    await client.query(
+        [id, pending ? "release_pending" : "stored", actual.toString(), input.versionId ?? null],
+    ));
+    await measureServerTiming("db_quota_write", () => client.query(
         `update filesvc.department_storage_quotas set reserved_bytes=reserved_bytes-$4::bigint,
       used_bytes=used_bytes+$5::bigint,revision=revision+1,updated_at=now()
       where tenant_id=$1 and application_id=$2 and department_id=$3`,
-        [app.tenantId, app.applicationId, entry.department_id, reserved.toString(), actual.toString()],
-    );
-    await recordAudit(
+        [app.tenantId, app.applicationId, departmentId, reserved.toString(), actual.toString()],
+    ));
+    await measureServerTiming("db_quota_audit", () => recordAudit(
         app,
         {
             action: pending ? "storage.quota_release_pending" : "storage.quota_stored",
             outcome: "success",
             resourceType: "file",
             resourceId: input.fileId,
-            details: { departmentId: entry.department_id, bytes: actual.toString(), versionId: input.versionId ?? null },
+            details: { departmentId, bytes: actual.toString(), versionId: input.versionId ?? null },
         },
         client,
-    );
+    ));
     return rejected;
 }
 

@@ -1,6 +1,6 @@
 "use client";
 import { FILE_ACCEPT, browserUploadMime } from "@/domain/files/file-validation";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, FileText, Upload } from "lucide-react";
 import { DialogClose, DialogShell } from "@/components/ui/dialog-shell";
 import type { Api, Department, FileRow, Scope } from "./model";
@@ -47,7 +47,7 @@ export function UploadQueue({
     scope,
     department,
     onClose,
-    onRefresh,
+    onFilesReady,
     onFile,
     onDepartment,
 }: {
@@ -55,13 +55,14 @@ export function UploadQueue({
     scope: Scope;
     department: Department;
     onClose: () => void;
-    onRefresh: () => void;
+    onFilesReady: () => void;
     onFile: (file: FileRow) => void;
     onDepartment: () => void;
 }) {
     const [results, setResults] = useState<Result[]>([]),
         [busy, setBusy] = useState(false);
     const lock = useRef(false);
+    const refreshedCompleted = useRef(0);
     const destination = [department.name, ...scope.path.map((f) => f.name)].join(" / ");
     async function run(files: File[], retry = false) {
         if (lock.current || (!retry && !files.length)) return;
@@ -83,6 +84,7 @@ export function UploadQueue({
                 ? { ...row, status: "waiting", retryable: false, message: undefined }
                 : row));
         } else {
+            refreshedCompleted.current = 0;
             setResults(rows);
         }
         const update = (index: number, change: Partial<Result>) => {
@@ -189,7 +191,6 @@ export function UploadQueue({
         } finally {
             lock.current = false;
             setBusy(false);
-            onRefresh();
         }
     }
     const counts = {
@@ -198,6 +199,12 @@ export function UploadQueue({
         partial: results.filter((r) => r.status === "partial").length,
         failed: results.filter((r) => r.status === "error" || r.status === "unknown").length,
     };
+    const { completed, pending } = counts;
+    useEffect(() => {
+        if (busy || pending > 0 || completed <= refreshedCompleted.current) return;
+        refreshedCompleted.current = completed;
+        onFilesReady();
+    }, [busy, completed, pending, onFilesReady]);
     return (
         <DialogShell
             open
@@ -271,7 +278,6 @@ export function UploadQueue({
                                                                     : item,
                                                             ),
                                                         );
-                                                        if (scan.status === "available") onRefresh();
                                                     }}
                                                 />
                                             ) : (

@@ -7,10 +7,14 @@ import { isMissingStorageObject, removeStoredObjectIfPresent } from "./worker-st
 export function scanStorage(supabase, origin, secret) {
     const base = new URL(origin);
     const get = base.protocol === "https:" ? httpsGet : httpGet;
-    async function info(bucket, key) {
+    async function info(bucket, key, { requireObject = false } = {}) {
         const {data,error} = await supabase.storage.from(bucket).info(key);
-        if (isMissingStorageObject(error)) return null;
-        if (error || !data || !Number.isSafeInteger(data.size)) throw scanError("storage_unavailable");
+        if (isMissingStorageObject(error)) {
+            if (requireObject) throw Object.assign(scanError("object_changed",true), { cause: error });
+            return null;
+        }
+        if (error) throw Object.assign(scanError("storage_unavailable"), { cause: error });
+        if (!data || !Number.isSafeInteger(data.size)) throw scanError("storage_unavailable");
         return {sizeBytes:data.size,contentType:data.contentType??null,eTag:data.etag,version:data.version,lastModified:data.lastModified??data.updatedAt};
     }
     async function open(bucket, key, expected, signal) {
@@ -32,11 +36,11 @@ export function scanStorage(supabase, origin, secret) {
         const etag = response.headers.etag;
         if (response.statusCode === 412 || (etag && expected.eTag && etag !== expected.eTag)) {
             response.destroy();
-            throw scanError("object_changed",true);
+            throw Object.assign(scanError("object_changed",true), { status: response.statusCode });
         }
         if (response.statusCode !== 200) {
             response.destroy();
-            throw scanError("storage_unavailable");
+            throw Object.assign(scanError("storage_unavailable"), { status: response.statusCode });
         }
         return response;
     }
@@ -44,7 +48,7 @@ export function scanStorage(supabase, origin, secret) {
         info,open,
         async copy(bucket,source,destination) {
             const {error} = await supabase.storage.from(bucket).copy(source,destination);
-            if (error) throw scanError("copy_unavailable");
+            if (error) throw Object.assign(scanError("copy_unavailable"), { cause: error });
         },
         async remove(bucket,key) {
             await removeStoredObjectIfPresent(supabase,bucket,key);

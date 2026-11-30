@@ -6,7 +6,9 @@ export function scanError(code, permanent = false) {
     return Object.assign(new Error(code), { code, permanent });
 }
 
-async function exchange(address, command, signal, send) {
+async function exchange(address, command, signal, send, diagnostics) {
+    const measure = (stage, metric, run) => diagnostics ? diagnostics.measure(stage, metric, run, signal) : run();
+    const isScan = command === "INSTREAM";
     const socket = createConnection({ ...address, signal });
     let finished = false;
     const reply = new Promise((resolve, reject) => {
@@ -26,12 +28,13 @@ async function exchange(address, command, signal, send) {
     });
     // A remote close may precede the completion of a write or source read.
     reply.catch(() => undefined);
-    const write = (bytes) => new Promise((resolve, reject) => socket.write(bytes, (error) => error ? reject(error) : resolve()));
+    const write = (bytes) => measure(isScan ? "clamd_write" : "clamd_version", isScan ? "clamdWriteWaitMs" : undefined,
+        () => new Promise((resolve, reject) => socket.write(bytes, (error) => error ? reject(error) : resolve())));
     try {
-        await once(socket,"connect",{signal});
+        await measure("clamd_connect", "clamdConnectMs", () => once(socket,"connect",{signal}));
         await write(Buffer.from(`z${command}\0`));
         if (send) await send(write);
-        return await reply;
+        return await measure(isScan ? "clamd_reply" : "clamd_version", isScan ? "clamdReplyMs" : undefined, () => reply);
     } finally { socket.destroy(); }
 }
 
@@ -50,21 +53,42 @@ export function interpretScanReply(reply) {
     throw scanError("scanner_invalid_reply");
 }
 
-export async function checkScanner(address, signal) {
-    validateSignatureAge(await exchange(address,"VERSION",signal));
+export async function checkScanner(address, signal, diagnostics) {
+    const version = await exchange(address,"VERSION",signal,undefined,diagnostics);
+    try {
+        validateSignatureAge(version);
+    } catch (error) {
+        diagnostics?.recordFailure(error, "clamd_version", signal);
+        throw error;
+    }
 }
 
-export async function scanStream(address, openBody, expectedBytes, attemptSignal, timeoutMs = 90_000) {
+function observedBody(body, diagnostics, signal) {
+    if (!diagnostics) return body;
+    const iterator = body[Symbol.asyncIterator]();
+    return {
+        [Symbol.asyncIterator]() { return this; },
+        next: () => diagnostics.measure("storage_read", "storageReadWaitMs", () => iterator.next(), signal),
+        return: () => iterator.return?.() ?? { done: true },
+    };
+}
+
+export async function scanStream(address, openBody, expectedBytes, attemptSignal, timeoutMs = 90_000, diagnostics) {
     const signal = AbortSignal.any([attemptSignal, AbortSignal.timeout(timeoutMs)]);
-    await checkScanner(address,signal);
+    await checkScanner(address,signal,diagnostics);
     let sent = 0;
     const hash = createHash("sha256");
+    function rejectSizeMismatch() {
+        const error = scanError("object_changed",true);
+        diagnostics?.recordFailure(error, "storage_read", signal);
+        throw error;
+    }
     const reply = await exchange(address,"INSTREAM",signal,async (write) => {
         const body = await openBody(signal);
-        for await (const chunk of body) {
+        for await (const chunk of observedBody(body,diagnostics,signal)) {
             signal.throwIfAborted();
             sent += chunk.byteLength;
-            if (sent > expectedBytes) throw scanError("object_changed",true);
+            if (sent > expectedBytes) rejectSizeMismatch();
             hash.update(chunk);
             const size = Buffer.alloc(4);
             size.writeUInt32BE(chunk.byteLength);
@@ -73,10 +97,16 @@ export async function scanStream(address, openBody, expectedBytes, attemptSignal
                 await write(chunk);
             }
         }
-        if (sent !== expectedBytes) throw scanError("object_changed",true);
+        if (sent !== expectedBytes) rejectSizeMismatch();
         await write(Buffer.alloc(4));
-    });
-    const verdict = interpretScanReply(reply);
-    if (verdict === "clean") await checkScanner(address,signal);
+    },diagnostics);
+    let verdict;
+    try {
+        verdict = interpretScanReply(reply);
+    } catch (error) {
+        diagnostics?.recordFailure(error, "clamd_reply", signal);
+        throw error;
+    }
+    if (verdict === "clean") await checkScanner(address,signal,diagnostics);
     return { verdict, sha256:hash.digest("hex") };
 }

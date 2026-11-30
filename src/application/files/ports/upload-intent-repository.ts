@@ -32,11 +32,15 @@ export interface UploadRecord {
     status: string;
     expiresAt: Date;
     completedAt: Date | null;
+    scanJob: import("@/infrastructure/database/malware-scan-jobs").ScanJob | null;
 }
 
 export interface UploadIntentRepository {
     createPendingUpload(input: CreatePendingUploadInput): Promise<PendingUpload>;
-    findUpload(fileId: string, tenantId: string, applicationId: string): Promise<UploadRecord | null>;
+    findUploadForCompletion(
+        fileId: string,
+        actor: import("@/application/auth/authenticated-application").AuthenticatedApplication,
+    ): Promise<UploadRecord | null>;
     completeUpload(
         auditActor: import("@/application/auth/authenticated-application").AuthenticatedApplication,
         fileId: string,

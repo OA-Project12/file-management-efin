@@ -1,5 +1,5 @@
 import type { StoredObjectInfo } from "@/application/files/ports/object-storage";
-import { enqueueScan, type ScanJob } from "@/infrastructure/database/malware-scan-jobs";
+import { enqueueInitialUploadScan, type ScanJob } from "@/infrastructure/database/malware-scan-jobs";
 import "server-only";
 import type { Pool } from "pg";
 import type {
@@ -10,6 +10,7 @@ import type {
 } from "@/application/files/ports/upload-intent-repository";
 import { getDatabasePool } from "@/infrastructure/database/pool";
 import { recordAudit } from "@/infrastructure/audit/record-audit";
+import { measureServerTiming } from "@/infrastructure/http/server-timing";
 import type { AuthenticatedApplication } from "@/application/auth/authenticated-application";
 import { reserveStorage,settleStorage } from "./storage-quota-accounting";
 import type { UploadQuotaRejection } from "@/domain/storage/department-quota";
@@ -30,6 +31,7 @@ interface UploadRecordRow {
     status: string;
     expires_at: Date;
     completed_at: Date | null;
+    scan_job: ScanJob | null;
 }
 
 export class PostgresUploadIntentRepository implements UploadIntentRepository {
@@ -98,20 +100,26 @@ export class PostgresUploadIntentRepository implements UploadIntentRepository {
         }
     }
 
-    async findUpload(fileId: string, tenantId: string, applicationId: string): Promise<UploadRecord | null> {
-        const result = await this.pool.query<UploadRecordRow>(
-            `
+    async findUploadForCompletion(fileId: string, actor: AuthenticatedApplication): Promise<UploadRecord | null> {
+        const { rows: [row] } = await this.pool.query<UploadRecordRow>(`
         select f.id as file_id, f.original_name, f.bucket_id, f.object_key, f.size_bytes,
-               f.content_type, f.department_id, f.status, ui.expires_at, ui.completed_at
+               f.content_type, f.department_id, f.status, ui.expires_at, ui.completed_at,
+               case when j.id is not null then json_build_object(
+                   'id', j.id, 'file_id', j.file_id, 'version_id', j.version_id,
+                   'status', j.status, 'result_code', j.result_code
+               ) end as scan_job
         from filesvc.files f
         join filesvc.upload_intents ui on ui.file_id = f.id
+        left join filesvc.malware_scan_jobs j
+          on j.file_id = f.id and j.tenant_id = f.tenant_id and j.application_id = f.application_id
+         and j.kind = 'initial_upload' and j.version_id is null
         where f.id = $1 and f.tenant_id = $2 and f.application_id = $3
-        limit 1
-      `,
-            [fileId, tenantId, applicationId],
+          and case when $4::uuid is null or $5::boolean then true
+                   else filesvc.folder_visible(f.tenant_id, f.application_id, f.department_id, f.folder_id, $4)
+              end`,
+            [fileId, actor.tenantId, actor.applicationId, actor.userId ?? null, !!actor.isTenantAdmin],
         );
 
-        const row = result.rows[0];
         if (!row) return null;
         return {
             fileId: row.file_id,
@@ -124,6 +132,7 @@ export class PostgresUploadIntentRepository implements UploadIntentRepository {
             status: row.status,
             expiresAt: row.expires_at,
             completedAt: row.completed_at,
+            scanJob: row.scan_job,
         };
     }
 
@@ -138,22 +147,23 @@ export class PostgresUploadIntentRepository implements UploadIntentRepository {
         validationDetails: Record<string, string | null>,
         expected: StoredObjectInfo,
     ): Promise<false | ScanJob | UploadQuotaRejection> {
-        const client = await this.pool.connect();
+        const client = await measureServerTiming("db_connection", () => this.pool.connect());
         try {
-            await client.query("begin");
+            await measureServerTiming("db_prepare", () => client.query("begin"));
             // Match the cleanup/version paths: lock the document before its intent.
-            await client.query(
+            await measureServerTiming("db_prepare", () => client.query(
                 `select id from filesvc.files where id=$1 and tenant_id=$2 and application_id=$3 for update`,
-                [fileId,tenantId,applicationId],
-            );
-            const previous = await client.query<ScanJob>(
+                [fileId, tenantId, applicationId],
+            ));
+            const previous = await measureServerTiming("db_prepare", () => client.query<ScanJob>(
                 "select id,file_id,version_id,status,result_code from filesvc.malware_scan_jobs where file_id=$1 and tenant_id=$2 and application_id=$3 and kind='initial_upload'",
-                [fileId,tenantId,applicationId]);
+                [fileId, tenantId, applicationId],
+            ));
             if (previous.rows[0]) {
-                await client.query("commit");
+                await measureServerTiming("db_commit", () => client.query("commit"));
                 return previous.rows[0];
             }
-            const { rows: [source] } = await client.query<{
+            const { rows: [source] } = await measureServerTiming("db_prepare", () => client.query<{
                 bucket_id: string; object_key: string; size_bytes: string; expires_at: Date;
             }>(
                 `select f.bucket_id,f.object_key,f.size_bytes,ui.expires_at
@@ -162,30 +172,42 @@ export class PostgresUploadIntentRepository implements UploadIntentRepository {
                    and ui.completed_at is null and ui.expires_at>now() and f.status='pending_upload'
                  for update of ui`,
                 [fileId, tenantId, applicationId, departmentIds],
-            );
+            ));
             if (!source) {
-                await client.query("rollback");
+                await measureServerTiming("db_rollback", () => client.query("rollback"));
                 return false;
             }
 
-            const rejected=await settleStorage(client,auditActor,{fileId,bucketId:source.bucket_id,objectKey:source.object_key,
-                kind:"initial_upload",expectedBytes:Number(source.size_bytes),expiresAt:source.expires_at},actualSizeBytes);
-            if(rejected) {
-                await client.query(`update filesvc.files set status='quarantined',size_bytes=$2,content_type=$3,updated_at=now() where id=$1`,[fileId,actualSizeBytes,actualContentType]);
-                await recordAudit(auditActor,{action:"file.quarantined",outcome:"failure",resourceType:"file",resourceId:fileId,details:{reason:rejected}},client);
-                await client.query("commit");
+            const rejected = await measureServerTiming("db_quota", () => settleStorage(client, auditActor, {
+                fileId,
+                bucketId: source.bucket_id,
+                objectKey: source.object_key,
+                kind: "initial_upload",
+                expectedBytes: Number(source.size_bytes),
+                expiresAt: source.expires_at,
+            }, actualSizeBytes));
+            if (rejected) {
+                await measureServerTiming("db_quarantine", async () => {
+                    await client.query(
+                        "update filesvc.files set status='quarantined',size_bytes=$2,content_type=$3,updated_at=now() where id=$1",
+                        [fileId, actualSizeBytes, actualContentType],
+                    );
+                    await recordAudit(auditActor, {
+                        action: "file.quarantined", outcome: "failure", resourceType: "file", resourceId: fileId,
+                        details: { reason: rejected },
+                    }, client);
+                });
+                await measureServerTiming("db_commit", () => client.query("commit"));
                 return rejected;
             }
 
-            await client.query(
-                "update filesvc.files set status='pending_scan',size_bytes=$2,content_type=$3,updated_at=now() where id=$1",
-                [fileId,actualSizeBytes,actualContentType]);
-            const job = await enqueueScan(client,auditActor,{kind:"initial_upload",fileId,bucket:source.bucket_id,
-                key:source.object_key,expected,audit:validationDetails});
-            await client.query("commit");
+            const job = await measureServerTiming("db_enqueue", () => enqueueInitialUploadScan(client, auditActor, {
+                fileId, sizeBytes: actualSizeBytes, contentType: actualContentType, expected, audit: validationDetails,
+            }));
+            await measureServerTiming("db_commit", () => client.query("commit"));
             return job;
         } catch (error) {
-            await client.query("rollback").catch(() => undefined);
+            await measureServerTiming("db_rollback", () => client.query("rollback")).catch(() => undefined);
             throw error;
         } finally {
             client.release();

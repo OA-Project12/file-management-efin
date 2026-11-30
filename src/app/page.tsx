@@ -34,7 +34,8 @@ function DmsApplication() {
     const [scope, setScope] = useState<Scope>(emptyScope),
         [folders, setFolders] = useState<Folder[]>([]);
     const [trashDepartment, setTrashDepartment] = useState<string | null>(null),
-        [revision, setRevision] = useState(0),
+        [fileRevision, setFileRevision] = useState(0),
+        [folderRevision, setFolderRevision] = useState(0),
         [usersRevision, setUsersRevision] = useState(0);
     const [selected, setSelected] = useState<{
             file: FileRow;
@@ -74,7 +75,11 @@ function DmsApplication() {
             setLogoutBusy(false);
         }
     }
-    const refresh = useCallback(() => setRevision((value) => value + 1), []);
+    const refreshFiles = useCallback(() => setFileRevision((value) => value + 1), []);
+    const refresh = useCallback(() => {
+        refreshFiles();
+        setFolderRevision((value) => value + 1);
+    }, [refreshFiles]);
     const receiveFolders = useCallback((next: Folder[]) => setFolders(next), []);
     function focusPage() {
         requestAnimationFrame(() => {
@@ -170,7 +175,7 @@ function DmsApplication() {
             api={api}
             identity={identity}
             scope={scope}
-            folderRevision={revision}
+            folderRevision={folderRevision}
             tab={tab}
             details={detail}
             onTab={changeTab}
@@ -186,7 +191,8 @@ function DmsApplication() {
                     api={api}
                     scope={scope}
                     departments={identity.departments}
-                    revision={revision}
+                    fileRevision={fileRevision}
+                    folderRevision={folderRevision}
                     canManageFolders={identity.isTenantAdmin}
                     writeAllowed={identity.scopes.includes("files:write")}
                     onDepartment={selectDepartment}
@@ -245,7 +251,7 @@ function DmsApplication() {
                     scope={uploadScope}
                     department={identity.departments.find((d) => d.id === uploadScope.departmentId)!}
                     onClose={() => setUploadScope(null)}
-                    onRefresh={refresh}
+                    onFilesReady={refreshFiles}
                     onFile={openFile}
                     onDepartment={() => selectDepartment(uploadScope.departmentId)}
                 />

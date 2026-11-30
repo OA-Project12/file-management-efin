@@ -42,7 +42,8 @@ type Props = {
     api: Api;
     scope: Scope;
     departments: Department[];
-    revision: number;
+    fileRevision: number;
+    folderRevision: number;
     canManageFolders: boolean;
     writeAllowed: boolean;
     onDepartment: (id: string) => void;
@@ -74,7 +75,7 @@ function FileKindIcon({ file }: { file: FileRow }) {
     );
 }
 export function FilesWorkspace(props: Props) {
-    const { api, scope, revision, onFolders } = props;
+    const { api, scope, fileRevision, folderRevision, onFolders } = props;
     const [items, setItems] = useState<FileRow[]>([]),
         [folders, setFolders] = useState<Folder[]>([]),
         [cursor, setCursor] = useState<string | null>(null);
@@ -162,7 +163,7 @@ export function FilesWorkspace(props: Props) {
             clearTimeout(timer);
             invalidateRequest(serial);
         };
-    }, [load, revision]);
+    }, [load, fileRevision]);
     useEffect(() => {
         let active = true;
         const controller = new AbortController();
@@ -208,7 +209,7 @@ export function FilesWorkspace(props: Props) {
             clearTimeout(timer);
             controller.abort();
         };
-    }, [api, scope.departmentId, scope.folderId, revision, onFolders, folderRetry]);
+    }, [api, scope.departmentId, scope.folderId, folderRevision, onFolders, folderRetry]);
     function apply(event?: FormEvent) {
         event?.preventDefault();
         let q: string;
@@ -512,7 +513,7 @@ export function FilesWorkspace(props: Props) {
                         api={api}
                         departments={props.departments}
                         scope={scope}
-                        revision={revision}
+                        revision={folderRevision}
                         onDepartment={props.onDepartment}
                         onFolder={props.onFolderScope}
                         onClose={() => setExplorerOpen(false)}

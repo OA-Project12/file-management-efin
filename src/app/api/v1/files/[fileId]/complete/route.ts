@@ -1,12 +1,12 @@
-import { MalwareScanError, requireMalwareScan, scanResponse, findUploadScan } from "@/infrastructure/database/malware-scan-jobs";
+import { MalwareScanError, requireMalwareScan, scanResponse } from "@/infrastructure/database/malware-scan-jobs";
 import { validateStoredFile, validationObjectInfo } from "@/application/files/validate-stored-file";
 import { FileValidationError, validationAudit } from "@/domain/files/file-validation";
 import { logger } from "@/infrastructure/security/logger.mjs";
 import { auditRoute } from "@/infrastructure/audit/audit-route";
 import { storageQuotaErrorResponse } from "@/infrastructure/http/storage-quota-errors";
+import { measureServerTiming, withServerTiming } from "@/infrastructure/http/server-timing";
 import { StorageQuotaError } from "@/domain/storage/department-quota";
 import { authenticateApplicationKey } from "@/infrastructure/auth/application-key-authenticator";
-import { canSeeFile } from "@/application/auth/folder-visibility";
 import { SupabaseObjectStorage } from "@/infrastructure/storage/supabase-object-storage";
 import { PostgresUploadIntentRepository } from "@/infrastructure/database/postgres-upload-intent-repository";
 import { departmentIdsForRole, hasDepartmentRole } from "@/application/auth/department-authorization";
@@ -35,13 +35,11 @@ async function handlePOST(request: Request, context: { params: Promise<{ fileId:
         if (!UUID_PATTERN.test(fileId)) return errorResponse("invalid_file_id", "fileId must be a UUID.", 400);
 
         const repository = new PostgresUploadIntentRepository();
-        const upload = await repository.findUpload(fileId, application.tenantId, application.applicationId);
+        const upload = await measureServerTiming("db_lookup", () => repository.findUploadForCompletion(fileId, application));
         if (!upload) return errorResponse("file_not_found", "Upload intent was not found.", 404);
-        if (!await canSeeFile(application, fileId)) return errorResponse("file_not_found", "Upload intent was not found.", 404);
         if (!hasDepartmentRole(application, upload.departmentId, "editor"))
             return errorResponse("department_forbidden", "Editor access to this department is required.", 403);
-        const queued = await findUploadScan(application, fileId, "initial_upload");
-        if (queued) return scanResponse(queued,true);
+        if (upload.scanJob) return scanResponse(upload.scanJob, true);
         if (upload.status === "available" && upload.completedAt) {
             return Response.json({ data: { fileId, status: "available" } }, { headers: { "Cache-Control": "no-store" } });
         }
@@ -54,25 +52,27 @@ async function handlePOST(request: Request, context: { params: Promise<{ fileId:
         }
 
         const objectStorage = new SupabaseObjectStorage();
-        const objectInfo = await validationObjectInfo(objectStorage, upload.bucketId, upload.objectKey);
+        const objectInfo = await measureServerTiming("storage_metadata_before", () => validationObjectInfo(objectStorage, upload.bucketId, upload.objectKey));
         if (!objectInfo) return errorResponse("object_not_found", "The uploaded object was not found.", 409);
 
         let actualContentType = objectInfo.contentType ?? upload.contentType;
         if (objectInfo.sizeBytes > getMaxUploadSizeBytes()) {
-            await repository.quarantineUpload(application, fileId, application.tenantId, application.applicationId,objectInfo.sizeBytes,actualContentType);
+            await measureServerTiming("db_quarantine", () => repository.quarantineUpload(application, fileId, application.tenantId,
+                application.applicationId, objectInfo.sizeBytes, actualContentType));
             return errorResponse("file_too_large", "Uploaded object exceeds the configured size limit.", 413);
         }
 
         try {
-            actualContentType = await validateStoredFile(objectStorage, upload.bucketId, upload.objectKey, upload.originalName, upload.contentType, objectInfo);
+            actualContentType = await validateStoredFile(objectStorage, upload.bucketId, upload.objectKey, upload.originalName,
+                upload.contentType, objectInfo, measureServerTiming);
         } catch (error) {
             if (error instanceof FileValidationError && error.status === 415) {
-                await repository.quarantineUpload(application, fileId, application.tenantId, application.applicationId,
-                    objectInfo.sizeBytes, actualContentType, error.code, validationAudit(upload.contentType, error.detectedMime));
+                await measureServerTiming("db_quarantine", () => repository.quarantineUpload(application, fileId, application.tenantId,
+                    application.applicationId, objectInfo.sizeBytes, actualContentType, error.code, validationAudit(upload.contentType, error.detectedMime)));
             }
             throw error;
         }
-        const completed = await repository.completeUpload(
+        const completed = await measureServerTiming("db_queue", () => repository.completeUpload(
             application,
             fileId,
             application.tenantId,
@@ -82,7 +82,7 @@ async function handlePOST(request: Request, context: { params: Promise<{ fileId:
             actualContentType,
             validationAudit(upload.contentType, actualContentType),
             objectInfo,
-        );
+        ));
         if (!completed) return errorResponse("upload_not_pending", "This upload is no longer pending.", 409);
         if(typeof completed==="string") {
             throw new StorageQuotaError(completed);
@@ -102,4 +102,4 @@ async function handlePOST(request: Request, context: { params: Promise<{ fileId:
     }
 }
 
-export const POST = auditRoute("file.upload_complete", "file", handlePOST, { recordSuccess: false, signedUrl: false });
+export const POST = withServerTiming(auditRoute("file.upload_complete", "file", handlePOST, { recordSuccess: false, signedUrl: false }));
