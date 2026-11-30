@@ -101,6 +101,20 @@ try {
         `);
         checks.keyLifecycleSchema = lifecycle.ready;
         if (!lifecycle.ready) throw Object.assign(new Error(), { code: "KEY_LIFECYCLE_SCHEMA_REQUIRED" });
+        const { rows: [uploadAttempts] } = await pool.query(`
+            select case when count(*) = 2 then bool_and(
+                has_column_privilege(current_user, 'filesvc.files', attname, 'SELECT')
+                and has_column_privilege(current_user, 'filesvc.files', attname, 'UPDATE')
+            ) else false end
+            and exists (
+                select 1 from pg_index where indrelid = 'filesvc.files'::regclass
+                  and indexrelid = to_regclass('filesvc.files_incomplete_upload_listing_idx') and indisvalid
+            ) as ready
+              from pg_attribute where attrelid = 'filesvc.files'::regclass and not attisdropped
+                and attname in ('upload_dismissed_at', 'upload_replacement_file_id')
+        `);
+        checks.uploadAttemptSchema = uploadAttempts.ready;
+        if (!uploadAttempts.ready) throw Object.assign(new Error(), { code: "UPLOAD_ATTEMPT_SCHEMA_REQUIRED" });
     } else {
         await pool.query("select id from filesvc.outbox limit 0");
         checks.outboxReadable = true;
