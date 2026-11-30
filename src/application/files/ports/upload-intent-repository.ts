@@ -1,11 +1,14 @@
-export interface CreatePendingUploadInput {
+export interface PendingUploadDestination {
     auditActor: import("@/application/auth/authenticated-application").AuthenticatedApplication;
-    fileId: string;
     tenantId: string;
     applicationId: string;
     departmentId: string;
     folderId?: string | null;
     ownerSubject: string;
+}
+
+export interface PendingUploadFile {
+    fileId: string;
     bucketId: string;
     objectKey: string;
     originalName: string;
@@ -15,6 +18,8 @@ export interface CreatePendingUploadInput {
     tokenFingerprint: Buffer;
     expiresInSeconds: number;
 }
+
+export type CreatePendingUploadInput = PendingUploadDestination & PendingUploadFile;
 
 export interface PendingUpload {
     fileId: string;
@@ -35,8 +40,14 @@ export interface UploadRecord {
     scanJob: import("@/infrastructure/database/malware-scan-jobs").ScanJob | null;
 }
 
-export interface UploadIntentRepository {
+export type PendingUploadResult = { upload: PendingUpload } | { error: unknown };
+
+export interface PendingUploadRepository {
     createPendingUpload(input: CreatePendingUploadInput): Promise<PendingUpload>;
+    createPendingUploads(destination: PendingUploadDestination, files: PendingUploadFile[]): Promise<Map<string, PendingUploadResult>>;
+}
+
+export interface UploadIntentRepository extends PendingUploadRepository {
     findUploadForCompletion(
         fileId: string,
         actor: import("@/application/auth/authenticated-application").AuthenticatedApplication,

@@ -1,19 +1,22 @@
 import type { StoredObjectInfo } from "@/application/files/ports/object-storage";
 import { enqueueInitialUploadScan, type ScanJob } from "@/infrastructure/database/malware-scan-jobs";
 import "server-only";
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import type {
     CreatePendingUploadInput,
     PendingUpload,
+    PendingUploadDestination,
+    PendingUploadFile,
+    PendingUploadResult,
     UploadIntentRepository,
     UploadRecord,
 } from "@/application/files/ports/upload-intent-repository";
 import { getDatabasePool } from "@/infrastructure/database/pool";
-import { recordAudit } from "@/infrastructure/audit/record-audit";
+import { recordAudit, recordAuditEvents, type AuditEvent } from "@/infrastructure/audit/record-audit";
 import { measureServerTiming } from "@/infrastructure/http/server-timing";
 import type { AuthenticatedApplication } from "@/application/auth/authenticated-application";
-import { reserveStorage,settleStorage } from "./storage-quota-accounting";
-import type { UploadQuotaRejection } from "@/domain/storage/department-quota";
+import { lockQuota, reservationAudit, reserveStorage, settleStorage } from "./storage-quota-accounting";
+import { quotaBytes, StorageQuotaError, type UploadQuotaRejection } from "@/domain/storage/department-quota";
 
 interface UploadIntentRow {
     file_id: string;
@@ -32,6 +35,67 @@ interface UploadRecordRow {
     expires_at: Date;
     completed_at: Date | null;
     scan_job: ScanJob | null;
+}
+
+function uploadIntentAudit(departmentId: string, file: PendingUploadFile): AuditEvent {
+    return {
+        action: "file.upload_intent",
+        outcome: "success",
+        resourceType: "file",
+        resourceId: file.fileId,
+        details: { departmentId, sizeBytes: file.sizeBytes, contentType: file.contentType },
+    };
+}
+
+async function insertPendingUploads(client: PoolClient, destination: PendingUploadDestination, files: PendingUploadFile[]) {
+    const data = files.map((file) => ({
+        file_id: file.fileId, bucket_id: file.bucketId, object_key: file.objectKey,
+        original_name: file.originalName, content_type: file.contentType, size_bytes: file.sizeBytes,
+        checksum_sha256: file.checksumSha256, fingerprint: file.tokenFingerprint.toString("hex"),
+        expires_in_seconds: file.expiresInSeconds,
+    }));
+    return client.query<UploadIntentRow>(`
+        with inputs as (
+            select * from jsonb_to_recordset($1::jsonb) as item(
+                file_id uuid, bucket_id text, object_key text, original_name text, content_type text,
+                size_bytes bigint, checksum_sha256 text, fingerprint text, expires_in_seconds int
+            )
+        ), inserted_files as (
+            insert into filesvc.files (
+                id, tenant_id, application_id, department_id, owner_subject, bucket_id, object_key,
+                original_name, display_name, content_type, size_bytes, checksum_sha256, folder_id
+            )
+            select file_id, $2, $3, $4, $5, bucket_id, object_key,
+                   original_name, original_name, content_type, size_bytes, checksum_sha256, $6
+              from inputs
+            returning id, bucket_id, object_key, size_bytes
+        ), inserted_intents as (
+            insert into filesvc.upload_intents (file_id, token_fingerprint, expires_at)
+            select f.id, decode(i.fingerprint, 'hex'), now() + i.expires_in_seconds * interval '1 second'
+              from inserted_files f join inputs i on i.file_id = f.id
+            returning file_id, expires_at
+        ), inserted_allocations as (
+            insert into filesvc.storage_allocations (
+                tenant_id, application_id, department_id, file_id, kind, bucket_id, object_key, reserved_bytes, expires_at
+            )
+            select $2, $3, $4, f.id, 'initial_upload', f.bucket_id, f.object_key, f.size_bytes, i.expires_at
+              from inserted_files f join inserted_intents i on i.file_id = f.id
+            returning file_id, reserved_bytes
+        ), totals as (
+            select sum(reserved_bytes)::bigint as bytes, count(*) as files from inserted_allocations having count(*) > 0
+        ), updated_quota as (
+            update filesvc.department_storage_quotas q
+               set reserved_bytes = q.reserved_bytes + totals.bytes,
+                   revision = q.revision + totals.files, updated_at = now()
+              from totals
+             where q.tenant_id = $2 and q.application_id = $3 and q.department_id = $4
+            returning q.department_id
+        )
+        select i.file_id, i.expires_at
+          from inserted_intents i join inserted_allocations a using (file_id) cross join updated_quota`,
+        [JSON.stringify(data), destination.tenantId, destination.applicationId, destination.departmentId,
+            destination.ownerSubject, destination.folderId ?? null],
+    );
 }
 
 export class PostgresUploadIntentRepository implements UploadIntentRepository {
@@ -76,17 +140,7 @@ export class PostgresUploadIntentRepository implements UploadIntentRepository {
 
             await reserveStorage(client,input.auditActor,{fileId:input.fileId,bucketId:input.bucketId,objectKey:input.objectKey,
                 kind:"initial_upload",expectedBytes:input.sizeBytes,expiresAt:intentResult.rows[0].expires_at});
-            await recordAudit(
-                input.auditActor,
-                {
-                    action: "file.upload_intent",
-                    outcome: "success",
-                    resourceType: "file",
-                    resourceId: input.fileId,
-                    details: { departmentId: input.departmentId, sizeBytes: input.sizeBytes, contentType: input.contentType },
-                },
-                client,
-            );
+            await recordAudit(input.auditActor, uploadIntentAudit(input.departmentId, input), client);
             await client.query("commit");
             return {
                 fileId: intentResult.rows[0].file_id,
@@ -97,6 +151,82 @@ export class PostgresUploadIntentRepository implements UploadIntentRepository {
             throw error;
         } finally {
             client.release();
+        }
+    }
+
+    async createPendingUploads(destination: PendingUploadDestination, files: PendingUploadFile[]): Promise<Map<string, PendingUploadResult>> {
+        const results = await this.writePendingUploads(destination, files);
+        if (results) return results;
+
+        // A confirmed rollback on a row error lets healthy files keep their individual outcomes.
+        const individual = new Map<string, PendingUploadResult>();
+        for (const file of files) {
+            try {
+                individual.set(file.fileId, { upload: await this.createPendingUpload({ ...destination, ...file }) });
+            } catch (error) {
+                individual.set(file.fileId, { error });
+            }
+        }
+        return individual;
+    }
+
+    private async writePendingUploads(destination: PendingUploadDestination, files: PendingUploadFile[]): Promise<Map<string, PendingUploadResult> | null> {
+        const results = new Map<string, PendingUploadResult>();
+        if (!files.length) return results;
+
+        const { auditActor, departmentId } = destination;
+        const client = await measureServerTiming("db_connection", () => this.pool.connect());
+        let rowError = false;
+        let discardConnection = false;
+        try {
+            await measureServerTiming("db_begin", () => client.query("begin"));
+            const quota = await measureServerTiming("db_quota_lock", () => lockQuota(client, auditActor, departmentId));
+            let remaining = quota.limit_bytes === null
+                ? null : BigInt(quota.limit_bytes) - BigInt(quota.used_bytes) - BigInt(quota.reserved_bytes);
+            const accepted: PendingUploadFile[] = [];
+            const audits: AuditEvent[] = [];
+            for (const file of files) {
+                const amount = quotaBytes(String(file.sizeBytes));
+                if (amount === BigInt(0)) {
+                    results.set(file.fileId, { error: new StorageQuotaError("invalid_quota_bytes") });
+                    continue;
+                }
+                if (remaining !== null && amount > remaining) {
+                    results.set(file.fileId, { error: new StorageQuotaError("department_quota_exceeded") });
+                    continue;
+                }
+                if (remaining !== null) remaining -= amount;
+                accepted.push(file);
+                audits.push(reservationAudit(departmentId, { fileId: file.fileId, kind: "initial_upload" }, amount),
+                    uploadIntentAudit(departmentId, file));
+            }
+
+            if (accepted.length) {
+                const inserted = await measureServerTiming("db_batch_write", () => insertPendingUploads(client, destination, accepted))
+                    .catch((error: unknown) => {
+                        rowError = typeof error === "object" && error !== null && "code" in error &&
+                            typeof error.code === "string" && /^(22|23)/.test(error.code);
+                        throw error;
+                    });
+                if (inserted.rowCount !== accepted.length) throw new StorageQuotaError("quota_accounting_inconsistent");
+                await measureServerTiming("db_batch_audit", () => recordAuditEvents(auditActor, audits, client));
+                for (const row of inserted.rows) {
+                    results.set(row.file_id, { upload: { fileId: row.file_id, expiresAt: row.expires_at } });
+                }
+            }
+            await measureServerTiming("db_commit", () => client.query("commit"));
+            return results;
+        } catch (error) {
+            try {
+                await client.query("rollback");
+            } catch {
+                discardConnection = true;
+                throw error;
+            }
+            if (rowError) return null;
+            throw error;
+        } finally {
+            client.release(discardConnection);
         }
     }
 

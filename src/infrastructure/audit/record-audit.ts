@@ -33,12 +33,20 @@ export function auditInsertValues(app: AuthenticatedApplication, event: AuditEve
     ];
 }
 
+const insertAudit = `insert into filesvc.audit_log
+    (tenant_id, application_id, actor_kind, actor_id, action, outcome, resource_type, resource_id, request_id, details)`;
+
 export async function recordAudit(app: AuthenticatedApplication, event: AuditEvent, client?: PoolClient): Promise<void> {
-    const sql = `insert into filesvc.audit_log
-    (tenant_id, application_id, actor_kind, actor_id, action, outcome, resource_type, resource_id, request_id, details)
-    values ($1, $2, $3, $4, $5, $6, $7, $8::uuid, $9, $10::jsonb)`;
+    const sql = `${insertAudit} values ($1, $2, $3, $4, $5, $6, $7, $8::uuid, $9, $10::jsonb)`;
     const values = auditInsertValues(app, event);
     await (client ?? getDatabasePool()).query(sql, values);
+}
+
+export async function recordAuditEvents(app: AuthenticatedApplication, events: AuditEvent[], client: PoolClient): Promise<void> {
+    const rows = events.map((event) => auditInsertValues(app, event));
+    const tuples = rows.map((values, i) => `(${values.map((_, j) => `$${i * values.length + j + 1}`).join(", ")})`);
+    const result = await client.query(`${insertAudit} values ${tuples.join(", ")}`, rows.flat());
+    if (result.rowCount !== events.length) throw new Error("Upload intent audit was not fully recorded");
 }
 
 export async function recordUnidentifiedDenial(action: string, route: string, status: number, requestId: string = randomUUID()): Promise<void> {

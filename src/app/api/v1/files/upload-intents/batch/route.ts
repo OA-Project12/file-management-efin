@@ -4,6 +4,7 @@ import { logger } from "@/infrastructure/security/logger.mjs";
 import { auditRoute } from "@/infrastructure/audit/audit-route";
 import { RequestFileUpload } from "@/application/files/request-file-upload";
 import { storageQuotaErrorDetails } from "@/infrastructure/http/storage-quota-errors";
+import { measureServerTiming, withServerTiming } from "@/infrastructure/http/server-timing";
 import { departmentIdsForRole, hasDepartmentRole } from "@/application/auth/department-authorization";
 import { authenticateApplicationKey } from "@/infrastructure/auth/application-key-authenticator";
 import { PostgresUploadIntentRepository } from "@/infrastructure/database/postgres-upload-intent-repository";
@@ -100,7 +101,7 @@ async function handlePOST(request: Request): Promise<Response> {
         requireMalwareScan();
         let body: unknown;
         try {
-            body = await readBody(request);
+            body = await measureServerTiming("batch_body", () => readBody(request));
         } catch (error) {
             if (error instanceof RangeError) return errorResponse("request_too_large", "Request body is too large.", 413);
             throw error;
@@ -124,39 +125,32 @@ async function handlePOST(request: Request): Promise<Response> {
 
         const configured = Number(process.env.MAX_UPLOAD_SIZE_BYTES ?? DEFAULT_MAX_UPLOAD_SIZE_BYTES);
         const maxSize = Number.isSafeInteger(configured) && configured > 0 ? configured : DEFAULT_MAX_UPLOAD_SIZE_BYTES;
-        const folderId = await uploadFolder(application,departmentId,input.folderId);
+        const folderId = await measureServerTiming("batch_folder", () => uploadFolder(application, departmentId, input.folderId));
         const useCase = new RequestFileUpload(new PostgresUploadIntentRepository(), new SupabaseObjectStorage());
-        const items = [];
-        for (const [index, value] of input.files.entries()) {
-            const result = validateFile(value, maxSize);
-            if ("error" in result) {
-                items.push({ index, status: "error", error: result.error });
-                continue;
-            }
-            try {
-                const upload = await useCase.execute({
-                    auditActor: application,
-                    tenantId: application.tenantId,
-                    applicationId: application.applicationId,
-                    departmentId,
-                    folderId,
-                    ownerSubject,
-                    ...result.file,
-                });
-                items.push({ index, status: "ready", ...upload });
-            } catch (error) {
-                const quota=storageQuotaErrorDetails(error);
-                logger.error("Could not create batch upload intent", {
-                    index,
-                    message: error instanceof Error ? error.message : "Unknown error",
-                });
-                items.push({
-                    index,
-                    status: "error",
-                    error: { code:quota?.code??"service_unavailable",message:quota?.message??"Could not create an upload intent for this file." },
-                });
-            }
-        }
+        const validated = input.files.map((value) => validateFile(value, maxSize));
+        const files = validated.flatMap((entry) => "file" in entry ? [entry.file] : []);
+        const results = await useCase.executeBatch({
+            auditActor: application,
+            tenantId: application.tenantId,
+            applicationId: application.applicationId,
+            departmentId,
+            folderId,
+            ownerSubject,
+        }, files, measureServerTiming);
+        let validIndex = 0;
+        const items = validated.map((entry, index) => {
+            if ("error" in entry) return { index, status: "error", error: entry.error };
+            const result = results[validIndex++];
+            if ("upload" in result) return { index, status: "ready", ...result.upload };
+
+            const quota = storageQuotaErrorDetails(result.error);
+            if (!quota) logger.error("Could not create batch upload intent", { index, code: "service_unavailable" });
+            return {
+                index,
+                status: "error",
+                error: { code: quota?.code ?? "service_unavailable", message: quota?.message ?? "Could not create an upload intent for this file." },
+            };
+        });
         const readyCount = items.filter((item) => item.status === "ready").length;
         return Response.json(
             { data: { items, readyCount, errorCount: items.length - readyCount } },
@@ -169,4 +163,4 @@ async function handlePOST(request: Request): Promise<Response> {
     }
 }
 
-export const POST = auditRoute("file.upload_batch", "file", handlePOST, { recordSuccess: false, signedUrl: false });
+export const POST = withServerTiming(auditRoute("file.upload_batch", "file", handlePOST, { recordSuccess: false, signedUrl: false }));

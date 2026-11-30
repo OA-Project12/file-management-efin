@@ -2,7 +2,7 @@ import "server-only";
 import type { PoolClient } from "pg";
 import type { AuthenticatedApplication } from "@/application/auth/authenticated-application";
 import { quotaBytes, StorageQuotaError, type UploadQuotaRejection } from "@/domain/storage/department-quota";
-import { recordAudit } from "@/infrastructure/audit/record-audit";
+import { recordAudit, type AuditEvent } from "@/infrastructure/audit/record-audit";
 import { measureServerTiming } from "@/infrastructure/http/server-timing";
 
 type ObjectInput = {
@@ -37,7 +37,7 @@ async function department(client: PoolClient, app: AuthenticatedApplication, fil
     if (!file) throw new StorageQuotaError("quota_file_not_found");
     return file.department_id;
 }
-async function lockQuota(client: PoolClient, app: AuthenticatedApplication, departmentId: string) {
+export async function lockQuota(client: PoolClient, app: AuthenticatedApplication, departmentId: string) {
     const quota = (
         await client.query<QuotaRow>(
             `select limit_bytes::text,used_bytes::text,reserved_bytes::text,initialized_at
@@ -48,6 +48,16 @@ async function lockQuota(client: PoolClient, app: AuthenticatedApplication, depa
     if (!quota) throw new StorageQuotaError("department_quota_not_found");
     if (quota.limit_bytes !== null && !quota.initialized_at) throw new StorageQuotaError("quota_accounting_not_ready");
     return quota;
+}
+
+export function reservationAudit(departmentId: string, input: Pick<ObjectInput, "fileId" | "versionId" | "kind">, amount: bigint): AuditEvent {
+    return {
+        action: "storage.quota_reserved",
+        outcome: "success",
+        resourceType: "file",
+        resourceId: input.fileId,
+        details: { departmentId, bytes: amount.toString(), versionId: input.versionId ?? null, kind: input.kind },
+    };
 }
 async function allocation(client: PoolClient, app: AuthenticatedApplication, input: ObjectInput): Promise<Allocation | undefined> {
     return (
@@ -102,17 +112,7 @@ export async function reserveStorage(client: PoolClient, app: AuthenticatedAppli
       revision=revision+1,updated_at=now() where tenant_id=$1 and application_id=$2 and department_id=$3`,
         [app.tenantId, app.applicationId, dept, amount.toString()],
     ));
-    await measureServerTiming("db_quota_audit", () => recordAudit(
-        app,
-        {
-            action: "storage.quota_reserved",
-            outcome: "success",
-            resourceType: "file",
-            resourceId: input.fileId,
-            details: { departmentId: dept, bytes: amount.toString(), versionId: input.versionId ?? null, kind: input.kind },
-        },
-        client,
-    ));
+    await measureServerTiming("db_quota_audit", () => recordAudit(app, reservationAudit(dept, input, amount), client));
 }
 
 export async function settleStorage(
