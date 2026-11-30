@@ -23,6 +23,54 @@ interface UploadIntentRow {
     expires_at: Date;
 }
 
+type ManageableUpload = {
+    department_id: string;
+    folder_id: string | null;
+    owner_subject: string;
+    status: string;
+    current_version_id: string | null;
+    deleted_at: Date | null;
+    trashed_at: Date | null;
+    completed_at: Date | null;
+    upload_dismissed_at: Date | null;
+    upload_replacement_file_id: string | null;
+    active_scan: boolean;
+};
+
+export class UploadAttemptError extends Error {
+    constructor(readonly code: "file_not_found" | "upload_attempt_conflict") { super(code); }
+}
+
+async function findManageableUpload(db: Pool | PoolClient, actor: AuthenticatedApplication, fileId: string) {
+    const result = await db.query<ManageableUpload>(`
+        select f.department_id, f.folder_id, f.owner_subject, f.status, f.current_version_id,
+               f.deleted_at, f.trashed_at, f.upload_dismissed_at, f.upload_replacement_file_id, ui.completed_at,
+               exists (
+                 select 1 from filesvc.malware_scan_jobs j where j.file_id = f.id and j.tenant_id = f.tenant_id
+                   and j.application_id = f.application_id and j.status in ('pending_scan', 'scanning')
+               ) as active_scan
+          from filesvc.files f
+          join filesvc.upload_intents ui on ui.file_id = f.id
+          join filesvc.tenant_users member on member.tenant_id = f.tenant_id and member.user_id = $4::uuid
+          join filesvc.departments d on d.tenant_id = f.tenant_id and d.application_id = f.application_id
+            and d.id = f.department_id and d.status = 'active'
+          left join filesvc.user_department_roles role on role.tenant_id = f.tenant_id and role.application_id = f.application_id
+            and role.department_id = f.department_id and role.user_id = member.user_id
+         where f.id = $1 and f.tenant_id = $2 and f.application_id = $3
+           and member.status = 'active' and member.is_admin = $5::boolean
+           and (member.is_admin or role.role = 'admin' or (role.role = 'editor' and f.owner_subject = $4::uuid::text))
+           and (member.is_admin or filesvc.folder_visible(f.tenant_id, f.application_id, f.department_id, f.folder_id, $4::uuid))`,
+        [fileId, actor.tenantId, actor.applicationId, actor.userId, !!actor.isTenantAdmin],
+    );
+    const row = result.rows[0];
+    if (!row) throw new UploadAttemptError("file_not_found");
+    if ((row.status !== "pending_upload" && row.status !== "failed") || row.current_version_id ||
+        row.deleted_at || row.trashed_at || row.completed_at || row.active_scan) {
+        throw new UploadAttemptError("upload_attempt_conflict");
+    }
+    return row;
+}
+
 interface UploadRecordRow {
     file_id: string;
     original_name: string;
@@ -106,51 +154,121 @@ export class PostgresUploadIntentRepository implements UploadIntentRepository {
 
         try {
             await client.query("begin");
-            await client.query(
-                `
-          insert into filesvc.files (
-            id, tenant_id, application_id, department_id, owner_subject, bucket_id, object_key,
-            original_name, display_name, content_type, size_bytes, checksum_sha256, folder_id
-          ) values ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, $11, $12)
-        `,
-                [
-                    input.fileId,
-                    input.tenantId,
-                    input.applicationId,
-                    input.departmentId,
-                    input.ownerSubject,
-                    input.bucketId,
-                    input.objectKey,
-                    input.originalName,
-                    input.contentType,
-                    input.sizeBytes,
-                    input.checksumSha256,
-                    input.folderId ?? null,
-                ],
-            );
-
-            const intentResult = await client.query<UploadIntentRow>(
-                `
-          insert into filesvc.upload_intents (file_id, token_fingerprint, expires_at)
-          values ($1, $2, now() + ($3::int * interval '1 second'))
-          returning file_id, expires_at
-        `,
-                [input.fileId, input.tokenFingerprint, input.expiresInSeconds],
-            );
-
-            await reserveStorage(client,input.auditActor,{fileId:input.fileId,bucketId:input.bucketId,objectKey:input.objectKey,
-                kind:"initial_upload",expectedBytes:input.sizeBytes,expiresAt:intentResult.rows[0].expires_at});
-            await recordAudit(input.auditActor, uploadIntentAudit(input.departmentId, input), client);
+            const pending = await this.insertPendingUpload(client, input);
             await client.query("commit");
-            return {
-                fileId: intentResult.rows[0].file_id,
-                expiresAt: intentResult.rows[0].expires_at,
-            };
+            return pending;
         } catch (error) {
             await client.query("rollback").catch(() => undefined);
             throw error;
         } finally {
             client.release();
+        }
+    }
+
+    private async insertPendingUpload(client: PoolClient, input: CreatePendingUploadInput): Promise<PendingUpload> {
+        await client.query(
+            `
+      insert into filesvc.files (
+        id, tenant_id, application_id, department_id, owner_subject, bucket_id, object_key,
+        original_name, display_name, content_type, size_bytes, checksum_sha256, folder_id
+      ) values ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, $11, $12)
+    `,
+            [
+                input.fileId,
+                input.tenantId,
+                input.applicationId,
+                input.departmentId,
+                input.ownerSubject,
+                input.bucketId,
+                input.objectKey,
+                input.originalName,
+                input.contentType,
+                input.sizeBytes,
+                input.checksumSha256,
+                input.folderId ?? null,
+            ],
+        );
+
+        const intentResult = await client.query<UploadIntentRow>(
+            `
+      insert into filesvc.upload_intents (file_id, token_fingerprint, expires_at)
+      values ($1, $2, now() + ($3::int * interval '1 second'))
+      returning file_id, expires_at
+    `,
+            [input.fileId, input.tokenFingerprint, input.expiresInSeconds],
+        );
+
+        await reserveStorage(client,input.auditActor,{fileId:input.fileId,bucketId:input.bucketId,objectKey:input.objectKey,
+            kind:"initial_upload",expectedBytes:input.sizeBytes,expiresAt:intentResult.rows[0].expires_at});
+        await recordAudit(input.auditActor, uploadIntentAudit(input.departmentId, input), client);
+        return {
+            fileId: intentResult.rows[0].file_id,
+            expiresAt: intentResult.rows[0].expires_at,
+        };
+    }
+
+    async getRetryDestination(actor: AuthenticatedApplication, fileId: string): Promise<PendingUploadDestination> {
+        const row = await findManageableUpload(this.pool, actor, fileId);
+        if (row.upload_dismissed_at) throw new UploadAttemptError("upload_attempt_conflict");
+        return {
+            auditActor: actor, tenantId: actor.tenantId, applicationId: actor.applicationId,
+            departmentId: row.department_id, folderId: row.folder_id, ownerSubject: row.owner_subject,
+        };
+    }
+
+    async replaceUpload(fileId: string, input: CreatePendingUploadInput): Promise<PendingUpload> {
+        return this.manageUpload(fileId, input.auditActor, input);
+    }
+
+    async discardUpload(fileId: string, actor: AuthenticatedApplication): Promise<void> {
+        await this.manageUpload(fileId, actor);
+    }
+
+    private manageUpload(fileId: string, actor: AuthenticatedApplication, replacement: CreatePendingUploadInput): Promise<PendingUpload>;
+    private manageUpload(fileId: string, actor: AuthenticatedApplication): Promise<undefined>;
+    private async manageUpload(fileId: string, actor: AuthenticatedApplication, replacement?: CreatePendingUploadInput): Promise<PendingUpload | undefined> {
+        const client = await this.pool.connect();
+        let discardConnection = false;
+        try {
+            await client.query("begin");
+            // Read authorization and state again after acquiring the lock shared with completion and cleanup.
+            await client.query("select id from filesvc.files where id=$1 and tenant_id=$2 and application_id=$3 for update",
+                [fileId, actor.tenantId, actor.applicationId]);
+            const row = await findManageableUpload(client, actor, fileId);
+            if (row.upload_dismissed_at) {
+                if (replacement || row.upload_replacement_file_id) throw new UploadAttemptError("upload_attempt_conflict");
+                await client.query("commit");
+                return;
+            }
+
+            let pending: PendingUpload | undefined;
+            if (replacement) {
+                if (row.department_id !== replacement.departmentId || row.folder_id !== replacement.folderId ||
+                    row.owner_subject !== replacement.ownerSubject) throw new UploadAttemptError("upload_attempt_conflict");
+                pending = await this.insertPendingUpload(client, replacement);
+            }
+            const hidden = await client.query(`
+                update filesvc.files set status = 'failed', updated_at = now(),
+                  upload_dismissed_at = now(), upload_replacement_file_id = $4
+                 where id = $1 and tenant_id = $2 and application_id = $3
+                   and status in ('pending_upload', 'failed') and upload_dismissed_at is null`,
+                [fileId, actor.tenantId, actor.applicationId, pending?.fileId ?? null],
+            );
+            if (hidden.rowCount !== 1) throw new UploadAttemptError("upload_attempt_conflict");
+            await recordAuditEvents(actor, [{
+                action: pending ? "file.upload_retried" : "file.upload_discarded",
+                outcome: "success",
+                resourceType: "file",
+                resourceId: fileId,
+                details: { beforeStatus: row.status, replacementFileId: pending?.fileId ?? null },
+            }], client);
+            await client.query("commit");
+            return pending;
+        } catch (error) {
+            await client.query("rollback").catch(() => { discardConnection = true; });
+            throw error;
+        } finally {
+            client.release(discardConnection);
         }
     }
 
@@ -244,6 +362,7 @@ export class PostgresUploadIntentRepository implements UploadIntentRepository {
           on j.file_id = f.id and j.tenant_id = f.tenant_id and j.application_id = f.application_id
          and j.kind = 'initial_upload' and j.version_id is null
         where f.id = $1 and f.tenant_id = $2 and f.application_id = $3
+          and f.upload_dismissed_at is null
           and case when $4::uuid is null or $5::boolean then true
                    else filesvc.folder_visible(f.tenant_id, f.application_id, f.department_id, f.folder_id, $4)
               end`,

@@ -4,7 +4,8 @@ import { ListFiles } from "@/application/files/list-files";
 import type { FilePagePosition } from "@/application/files/ports/file-repository";
 import { authenticateApplicationKey } from "@/infrastructure/auth/application-key-authenticator";
 import { PostgresFileRepository } from "@/infrastructure/database/postgres-file-repository";
-import { accessibleDepartmentIds, hasDepartmentRole } from "@/application/auth/department-authorization";
+import { accessibleDepartmentIds, departmentIdsForRole, hasDepartmentRole } from "@/application/auth/department-authorization";
+import { isFileStatusFilter } from "@/domain/files/file-record";
 import { createHash } from "node:crypto";
 import { normalizeFileSearchQuery,InvalidFileSearchQuery } from "@/domain/files/file-search-query";
 
@@ -14,6 +15,7 @@ const MAX_PAGE_SIZE = 100;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 interface ListFilesRequest {
+    status?: unknown;
     q?: unknown;
     ownerSubject?: unknown;
     limit?: unknown;
@@ -120,6 +122,20 @@ async function handlePOST(request: Request): Promise<Response> {
         if (!application.userId && (!ownerSubject || ownerSubject.length > 255)) {
             return errorResponse("invalid_owner_subject", "ownerSubject must contain 1 to 255 characters.", 400);
         }
+        const status = body.status;
+        if (status !== undefined && !isFileStatusFilter(status)) {
+            return errorResponse("invalid_status", "status must be all, available, pending_upload, or failed.", 400);
+        }
+        const includeAttempts = status !== undefined && status !== "available";
+        if (includeAttempts && !application.userId) {
+            return errorResponse("forbidden", "Upload attempts are available to signed-in users.", 403);
+        }
+        const departmentIds = accessibleDepartmentIds(application);
+        const canManageAttempts = includeAttempts && application.scopes.includes("files:write");
+        const uploadEditorDepartmentIds = canManageAttempts ? departmentIdsForRole(application, "editor") : [];
+        const uploadAdminDepartmentIds = canManageAttempts
+            ? (application.isTenantAdmin ? departmentIds : departmentIdsForRole(application, "admin"))
+            : [];
 
         const limit = body.limit === undefined ? DEFAULT_PAGE_SIZE : body.limit;
         if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > MAX_PAGE_SIZE) {
@@ -167,10 +183,11 @@ async function handlePOST(request: Request): Promise<Response> {
             );
         }
         const createdBefore = createdTo ? new Date(Date.parse(createdTo) + 86_400_000).toISOString() : undefined;
-        const searchFingerprint=q?createHash('sha256').update(JSON.stringify([
+        const searchFingerprint=(q || status !== undefined)?createHash('sha256').update(JSON.stringify([
             application.tenantId,application.applicationId,ownerSubject,[application.userId?'user':'api_key',application.userId??application.keyId],Boolean(application.isTenantAdmin),
             accessibleDepartmentIds(application).sort(),q,folderId??null,departmentId??null,typeof tag==='string'?tag.trim():null,
             typeof contentType==='string'?contentType.toLowerCase():null,createdFrom??null,createdBefore??null,
+            ...(status === undefined ? [] : [status, [...uploadEditorDepartmentIds].sort(), [...uploadAdminDepartmentIds].sort()]),
         ])).digest('hex'):undefined;
         if(cursor&&cursor.searchFingerprint!==searchFingerprint)return errorResponse('invalid_cursor','cursor does not match the search criteria. Start from the first page.',400);
 
@@ -180,13 +197,16 @@ async function handlePOST(request: Request): Promise<Response> {
                 tenantId: application.tenantId,
                 applicationId: application.applicationId,
                 ownerSubject,
-                departmentIds: accessibleDepartmentIds(application),
+                departmentIds,
                 userId: application.userId,
                 isTenantAdmin: application.isTenantAdmin,
+                uploadEditorDepartmentIds,
+                uploadAdminDepartmentIds,
             },
             limit + 1,
             cursor ?? undefined,
             {
+                status,
                 q:q||undefined,
                 folderId: folderId as string | undefined,
                 departmentId: typeof departmentId === "string" ? departmentId : undefined,

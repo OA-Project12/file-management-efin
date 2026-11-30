@@ -594,6 +594,71 @@ tbody tr:hover {
   cursor: pointer;
 }
 
+.upload-status-filter {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block: 12px;
+}
+
+.upload-status-filter select {
+  min-height: 44px;
+  width: auto;
+  max-width: 100%;
+}
+
+.upload-attempt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-block-start: 4px;
+}
+
+.upload-attempt-actions > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.upload-attempt-actions button {
+  min-height: 44px;
+}
+
+.upload-attempt-status {
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: var(--warning);
+  background: var(--warning-surface);
+}
+
+.upload-attempt-status[data-state="failed"] {
+  color: var(--destructive);
+  background: var(--danger-surface);
+}
+
+.upload-attempt-row .filename,
+.file-card span.filename,
+.upload-attempt-filename {
+  overflow-wrap: anywhere;
+}
+
+.upload-attempt-row .upload-attempt-actions {
+  padding-inline-start: 49px;
+}
+
+.file-card .upload-attempt-actions {
+  grid-column: 1 / -1;
+  margin-block-start: 8px;
+  padding-inline-start: 48px;
+}
+
+.file-card .upload-attempt-actions button.secondary {
+  width: auto;
+}
+
 .name-disclosure {
   font-size: 12px;
   line-height: 20px;
@@ -1916,6 +1981,10 @@ tbody tr:hover {
 
   .file-card:last-child {
     border-bottom: 0;
+  }
+
+  .file-card.upload-attempt-card {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .file-card .file-card-preview {

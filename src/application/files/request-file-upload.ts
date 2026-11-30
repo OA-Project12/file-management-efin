@@ -3,6 +3,7 @@ import { validateDeclaredType } from "@/domain/files/file-validation";
 import { createHash, randomUUID } from "node:crypto";
 import type { ObjectStorage } from "@/application/files/ports/object-storage";
 import type {
+    CreatePendingUploadInput,
     PendingUpload,
     PendingUploadDestination,
     PendingUploadFile,
@@ -51,6 +52,12 @@ export class RequestFileUpload {
     async execute(input: RequestFileUploadInput) {
         const prepared = await this.prepare(input, input);
         const pending = await this.repository.createPendingUpload({ ...input, ...prepared.file });
+        return uploadTicket(prepared, pending);
+    }
+
+    async executeReplacement(input: RequestFileUploadInput, persist: (input: CreatePendingUploadInput) => Promise<PendingUpload>) {
+        const prepared = await this.prepare(input, input);
+        const pending = await persist({ ...input, ...prepared.file });
         return uploadTicket(prepared, pending);
     }
 

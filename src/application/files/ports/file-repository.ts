@@ -1,4 +1,4 @@
-import type { FileRecord } from "@/domain/files/file-record";
+import type { FileListStatus, FileRecord, FileStatusFilter } from "@/domain/files/file-record";
 
 export interface FileScope {
   auditActor?: import("@/application/auth/authenticated-application").AuthenticatedApplication;
@@ -8,6 +8,8 @@ export interface FileScope {
     departmentIds: string[];
     userId?: string;
     isTenantAdmin?: boolean;
+    uploadEditorDepartmentIds?: string[];
+    uploadAdminDepartmentIds?: string[];
 }
 
 export interface FilePagePosition {
@@ -39,10 +41,12 @@ export interface FileListItem {
     tags: string[];
     createdAt: Date;
     trashedAt?: Date;
+    status?: FileListStatus;
     trashedAtCursor?: string;
 }
 
 export interface FileSearchFilters {
+    status?: FileStatusFilter;
     q?: string;
     folderId?: string;
     departmentId?: string;

@@ -26,8 +26,8 @@ export function clientAddress(request) {
 }
 export function policyFor(path, method) {
     if (/\/(preview|download)-url$/.test(path)) return "grants";
-    if (/\/upload-intents(?:\/batch)?$/.test(path)) return "uploads";
-    if (/\/versions\/[^/]+\/restore$/.test(path) || path.endsWith("/purge")) return "destructive";
+    if (/\/upload-intents(?:\/batch)?$/.test(path) || path.endsWith("/retry-upload")) return "uploads";
+    if (/\/versions\/[^/]+\/restore$/.test(path) || path.endsWith("/purge") || path.endsWith("/discard-upload")) return "destructive";
     if (path.endsWith("/users/invite")) return "invites";
     if (/\/keys(?:\/[^/]+)?\/?$/.test(path) && ["POST", "PATCH", "DELETE"].includes(method)) return "keys";
     if (method === "POST" && /\/keys\/[^/]+\/rotate\/?$/.test(path)) return "keys";

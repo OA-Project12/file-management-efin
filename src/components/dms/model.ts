@@ -1,3 +1,5 @@
+import type { FileListStatus } from "@/domain/files/file-record";
+
 export type Role = "viewer" | "editor" | "admin";
 export type Department = { id: string; code: string; name: string; role: Role };
 export type Folder = {
@@ -8,6 +10,7 @@ export type Folder = {
 };
 export type FileRow = {
     id: string;
+    status?: FileListStatus;
     displayName?: string;
     originalName?: string;
     contentType: string;
@@ -74,6 +77,8 @@ const messages: Record<string, string> = {
     preview_not_supported: "ไฟล์ชนิดนี้ยังดูตัวอย่างไม่ได้ คุณดาวน์โหลดเพื่อเปิดในโปรแกรมที่รองรับได้",
     file_too_large: "ไฟล์เกินขนาดที่ระบบอนุญาต กรุณาตรวจขนาดไฟล์",
     upload_intent_expired: "คำขออัปโหลดหมดอายุ โปรดตรวจรายการก่อนเริ่มใหม่",
+    upload_attempt_conflict: "สถานะการอัปโหลดเปลี่ยนแล้ว กรุณาตรวจรายการเอกสารล่าสุด",
+    storage_send_failed: "ส่งไฟล์ไปยังพื้นที่จัดเก็บไม่สำเร็จ",
     upload_size_exceeds_reservation: "ขนาดจริงเกินพื้นที่ที่จอง ยังยืนยันไฟล์ไม่ได้",
     department_quota_exceeded: "พื้นที่หน่วยงานปลายทางไม่พอ กรุณาติดต่อผู้ดูแลหรือรอให้การลบถาวรเสร็จ",
     storage_maintenance: "ระบบพักการเปลี่ยนแปลงชั่วคราว คุณยังค้นหาและเปิดดูเอกสารได้ โปรดลองภายหลัง",

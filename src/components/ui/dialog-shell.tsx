@@ -15,6 +15,7 @@ type DialogShellProps = {
   dirty?: boolean;
   busy?: boolean;
   initialFocus?: "cancel";
+  fallbackFocus?: () => HTMLElement | null;
 };
 
 export function DialogShell({
@@ -27,6 +28,7 @@ export function DialogShell({
   dirty,
   busy = false,
   initialFocus,
+  fallbackFocus,
 }: DialogShellProps) {
   const [touched, setTouched] = useState(false);
   const [discard, setDiscard] = useState(false);
@@ -68,9 +70,10 @@ export function DialogShell({
             }
           }}
           onCloseAutoFocus={(event) => {
-            if (opener.current?.isConnected) {
+            const target = opener.current?.isConnected ? opener.current : fallbackFocus?.();
+            if (target?.isConnected) {
               event.preventDefault();
-              opener.current.focus();
+              target.focus();
             }
           }}
         >

@@ -1,5 +1,5 @@
 import { MalwareScanError, requireMalwareScan, uploadFolder } from "@/infrastructure/database/malware-scan-jobs";
-import { FileValidationError, validateDeclaredType } from "@/domain/files/file-validation";
+import { validateUploadFile } from "@/infrastructure/http/upload-file-input";
 import { logger } from "@/infrastructure/security/logger.mjs";
 import { auditRoute } from "@/infrastructure/audit/audit-route";
 import { RequestFileUpload } from "@/application/files/request-file-upload";
@@ -12,7 +12,6 @@ import { SupabaseObjectStorage } from "@/infrastructure/storage/supabase-object-
 
 const MAX_FILES = 20;
 const MAX_BODY_BYTES = 64 * 1024;
-const DEFAULT_MAX_UPLOAD_SIZE_BYTES = 25 * 1024 * 1024;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function errorResponse(code: string, message: string, status: number): Response {
@@ -39,57 +38,6 @@ async function readBody(request: Request): Promise<unknown> {
     } catch {
         return null;
     }
-}
-
-type FileInput = { originalName?: unknown; contentType?: unknown; sizeBytes?: unknown; checksumSha256?: unknown };
-
-function validateFile(
-    value: unknown,
-    maxSize: number,
-):
-    | { file: { originalName: string; contentType: string; sizeBytes: number; checksumSha256: string | null } }
-    | { error: { code: string; message: string } } {
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-        return { error: { code: "invalid_file", message: "Each file must be a JSON object." } };
-    }
-    const input = value as FileInput;
-    const originalName =
-        typeof input.originalName === "string"
-            ? input.originalName
-                  .replace(/[\\/]/g, "_")
-                  .replace(/[\u0000-\u001f\u007f]/g, "")
-                  .trim()
-            : "";
-    const contentType = typeof input.contentType === "string" ? input.contentType.trim() : "";
-    if (!originalName || originalName.length > 1024) {
-        return { error: { code: "invalid_file_name", message: "originalName must contain 1 to 1024 characters." } };
-    }
-    if (!contentType || contentType.length > 255 || !/^[\w!#$&^_.+-]+\/[\w!#$&^_.+-]+$/.test(contentType)) {
-        return { error: { code: "invalid_content_type", message: "contentType must be a valid media type." } };
-    }
-    if (typeof input.sizeBytes !== "number" || !Number.isSafeInteger(input.sizeBytes) || input.sizeBytes < 1) {
-        return { error: { code: "invalid_size", message: "sizeBytes must be a positive integer." } };
-    }
-    if (input.sizeBytes > maxSize) {
-        return { error: { code: "file_too_large", message: "File exceeds the configured upload size limit." } };
-    }
-    const checksum = input.checksumSha256;
-    if (checksum !== undefined && checksum !== null && (typeof checksum !== "string" || !/^[a-f0-9]{64}$/i.test(checksum))) {
-        return { error: { code: "invalid_checksum", message: "checksumSha256 must be a 64-character SHA-256 hex value." } };
-    }
-    try { validateDeclaredType(originalName, contentType); }
-    catch (error) {
-        if (error instanceof FileValidationError) return { error: { code: error.code, message: error.message } };
-        throw error;
-    }
-    return {
-        file: {
-            originalName,
-            contentType,
-            sizeBytes: input.sizeBytes,
-            checksumSha256: typeof checksum === "string" ? checksum.toLowerCase() : null,
-        },
-    };
 }
 
 async function handlePOST(request: Request): Promise<Response> {
@@ -123,11 +71,9 @@ async function handlePOST(request: Request): Promise<Response> {
             return errorResponse("invalid_files", `files must contain 1 to ${MAX_FILES} entries.`, 400);
         }
 
-        const configured = Number(process.env.MAX_UPLOAD_SIZE_BYTES ?? DEFAULT_MAX_UPLOAD_SIZE_BYTES);
-        const maxSize = Number.isSafeInteger(configured) && configured > 0 ? configured : DEFAULT_MAX_UPLOAD_SIZE_BYTES;
         const folderId = await measureServerTiming("batch_folder", () => uploadFolder(application, departmentId, input.folderId));
         const useCase = new RequestFileUpload(new PostgresUploadIntentRepository(), new SupabaseObjectStorage());
-        const validated = input.files.map((value) => validateFile(value, maxSize));
+        const validated = input.files.map(validateUploadFile);
         const files = validated.flatMap((entry) => "file" in entry ? [entry.file] : []);
         const results = await useCase.executeBatch({
             auditActor: application,

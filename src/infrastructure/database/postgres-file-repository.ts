@@ -2,7 +2,7 @@ import type { StoredObjectInfo } from "@/application/files/ports/object-storage"
 import { enqueueScan, MalwareScanError, type ScanJob } from "@/infrastructure/database/malware-scan-jobs";
 import "server-only";
 import { Pool } from "pg";
-import type { FileRecord } from "@/domain/files/file-record";
+import type { FileListStatus, FileRecord } from "@/domain/files/file-record";
 import type {
     FileListItem,
     FileDeletionRequestResult,
@@ -44,6 +44,7 @@ interface FileListRow {
     created_at: Date;
     trashed_at?: Date;
     trashed_at_cursor?: string;
+    status: FileListStatus;
 }
 
 interface DeletableFileRow {
@@ -100,17 +101,28 @@ export class PostgresFileRepository implements FileRepository {
         before?: FilePagePosition,
         filters: FileSearchFilters = {},
     ): Promise<FileListItem[]> {
+        const includeAttempts = filters.status !== undefined && filters.status !== "available";
+        const statusFilter = includeAttempts ? `(
+            ($17::text = 'all' and f.status = 'available')
+            or (
+                f.status in ('pending_upload', 'failed') and ($17 = 'all' or f.status = $17)
+                and f.current_version_id is null and f.trashed_at is null and f.upload_dismissed_at is null
+                and exists (select 1 from filesvc.upload_intents ui where ui.file_id = f.id and ui.completed_at is null)
+                and (f.department_id = any($19::uuid[])
+                     or (f.owner_subject = $14::uuid::text and f.department_id = any($18::uuid[])))
+            )
+        )` : "f.status = 'available'";
         const result = await this.pool.query<FileListRow>(
             `
         select f.id, f.original_name, f.display_name, f.content_type, f.size_bytes,
-               f.folder_id, f.department_id, d.name as department, f.tags, f.created_at
+               f.folder_id, f.department_id, d.name as department, f.tags, f.created_at, f.status
         from filesvc.files f
         join filesvc.departments d
           on d.id = f.department_id and d.tenant_id = f.tenant_id and d.application_id = f.application_id
         where f.tenant_id = $1
           and f.application_id = $2
           and ($3::text is null or f.owner_subject = $3)
-          and f.status = 'available'
+          and ${statusFilter}
           and f.deleted_at is null
           and f.department_id = any($10::uuid[])
           and ($14::uuid is null or $15::boolean or filesvc.folder_visible(f.tenant_id, f.application_id, f.department_id, f.folder_id, $14::uuid))
@@ -149,6 +161,7 @@ export class PostgresFileRepository implements FileRepository {
                 scope.userId ?? null,
                 scope.isTenantAdmin ?? false,
                 fileSearchPatterns(filters.q),
+                ...(includeAttempts ? [filters.status, scope.uploadEditorDepartmentIds ?? [], scope.uploadAdminDepartmentIds ?? []] : []),
             ],
         );
 
@@ -163,6 +176,7 @@ export class PostgresFileRepository implements FileRepository {
             department: row.department,
             tags: row.tags,
             createdAt: row.created_at,
+            ...(filters.status === undefined ? {} : { status: row.status }),
         }));
     }
 

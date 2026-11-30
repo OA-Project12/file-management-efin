@@ -19,10 +19,12 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { DialogClose, DialogShell } from "@/components/ui/dialog-shell";
 import { normalizeFileSearchQuery } from "@/domain/files/file-search-query";
+import { fileStatusFilters, isFileStatusFilter, type FileStatusFilter } from "@/domain/files/file-record";
 import type { Api, ApiError, Department, FileRow, Folder, Scope } from "./model";
 import { canWrite, errorText, fileName, fileSize, formatDate, isDenied, roleLabel } from "./model";
 import { LoadingRows, Notice, StatePanel } from "./common";
 import { FolderExplorer } from "./shell";
+import { isUploadAttempt, UploadAttemptActions, UploadAttemptDialog, uploadStatusLabels, type UploadAttemptAction, type UploadAttemptRow } from "./upload-attempt";
 
 type Filters = {
     q: string;
@@ -90,6 +92,8 @@ export function FilesWorkspace(props: Props) {
     const [departmentPicker, setDepartmentPicker] = useState(false),
         [target, setTarget] = useState("");
     const [previousPositions, setPreviousPositions] = useState(false);
+    const [status, setStatus] = useState<FileStatusFilter>("all");
+    const [uploadAttempt, setUploadAttempt] = useState<{ file: UploadAttemptRow; action: UploadAttemptAction } | null>(null);
     const [explorerOpen, setExplorerOpen] = useState(false);
     const [actionsOpen, setActionsOpen] = useState(false);
     const [folderLoading, setFolderLoading] = useState(false),
@@ -100,10 +104,16 @@ export function FilesWorkspace(props: Props) {
     const scopeDenied = fileDenied || folderDenied;
     const serial = useRef(0),
         input = useRef<HTMLInputElement>(null);
-    const previousSearch = useRef<{ filters: Filters; departmentId: string; folderId: string } | null>(null);
+    const previousSearch = useRef<{ filters: Filters; departmentId: string; folderId: string; status?: FileStatusFilter } | null>(null);
     const department = props.departments.find((d) => d.id === scope.departmentId);
     const writer = props.writeAllowed && canWrite(department) && !scopeDenied,
         writers = props.writeAllowed ? props.departments.filter(canWrite) : [];
+    const showUploadStatuses = scope.departmentId ? props.writeAllowed && canWrite(department) : writers.length > 0;
+    const statusFilter = showUploadStatuses ? status : undefined;
+    function openUploadAttempt(file: UploadAttemptRow, action: UploadAttemptAction) {
+        setFeedback("");
+        setUploadAttempt({ file, action });
+    }
     const load = useCallback(
         async function run(next: string | null = null) {
             const id = ++serial.current;
@@ -111,10 +121,11 @@ export function FilesWorkspace(props: Props) {
             setError("");
             if (!next) {
                 const previous = previousSearch.current;
-                if (previous?.filters !== applied || previous.departmentId !== scope.departmentId || previous.folderId !== scope.folderId) {
+                if (previous?.filters !== applied || previous.departmentId !== scope.departmentId ||
+                    previous.folderId !== scope.folderId || previous.status !== statusFilter) {
                     setItems([]);
                 }
-                previousSearch.current = { filters: applied, departmentId: scope.departmentId, folderId: scope.folderId };
+                previousSearch.current = { filters: applied, departmentId: scope.departmentId, folderId: scope.folderId, status: statusFilter };
                 setCursor(null);
             }
             try {
@@ -125,6 +136,7 @@ export function FilesWorkspace(props: Props) {
                 };
                 if (scope.departmentId) body.departmentId = scope.departmentId;
                 if (scope.folderId) body.folderId = scope.folderId;
+                if (statusFilter) body.status = statusFilter;
                 if (next) body.cursor = next;
                 const response = await api<{
                     items: FileRow[];
@@ -155,7 +167,7 @@ export function FilesWorkspace(props: Props) {
                 if (id === serial.current) setLoading(false);
             }
         },
-        [api, scope.departmentId, scope.folderId, applied],
+        [api, scope.departmentId, scope.folderId, applied, statusFilter],
     );
     useEffect(() => {
         const timer = setTimeout(() => void load(), 0);
@@ -242,6 +254,7 @@ export function FilesWorkspace(props: Props) {
         setFeedback("");
     }
     function clearAll() {
+        setStatus("all");
         setDraft(empty);
         setApplied({ ...empty });
         setQueryError("");
@@ -508,6 +521,17 @@ export function FilesWorkspace(props: Props) {
                         </button>
                     )}
                 </div>
+                {showUploadStatuses && (
+                    <label className="upload-status-filter">
+                        สถานะเอกสาร
+                        <select value={status} onChange={(event) => {
+                            const value = event.target.value;
+                            if (isFileStatusFilter(value)) setStatus(value);
+                        }}>
+                            {fileStatusFilters.map((value) => <option key={value} value={value}>{uploadStatusLabels[value]}</option>)}
+                        </select>
+                    </label>
+                )}
                 {explorerOpen && (
                     <FolderExplorer
                         api={api}
@@ -649,7 +673,7 @@ export function FilesWorkspace(props: Props) {
                                         <th>ขนาด</th>
                                         <th className="column-date">วันที่สร้าง</th>
                                         <th>
-                                            <span className="sr-only">ดูตัวอย่าง</span>
+                                            <span className="sr-only">การจัดการเอกสาร</span>
                                         </th>
                                     </tr>
                                 </thead>
@@ -657,15 +681,20 @@ export function FilesWorkspace(props: Props) {
                                     {items.map((file) => (
                                         <tr
                                             key={file.id}
-                                            className="file-row"
+                                            className={isUploadAttempt(file) ? "upload-attempt-row" : "file-row"}
                                             data-selected={file.id === props.selectedFileId || undefined}
-                                            onClick={(event) => {
+                                            onClick={isUploadAttempt(file) ? undefined : (event) => {
                                                 event.currentTarget.querySelector<HTMLButtonElement>(".filename")?.focus();
                                                 props.onFile(file);
                                             }}
                                         >
                                             <td>
-                                                <button
+                                                {isUploadAttempt(file) ? (
+                                                    <>
+                                                        <span className="filename"><FileKindIcon file={file} /><b>{fileName(file)}</b></span>
+                                                        <UploadAttemptActions file={file} onAction={openUploadAttempt} />
+                                                    </>
+                                                ) : <button
                                                     className="filename"
                                                     onClick={(e) => {
                                                         e.stopPropagation();
@@ -686,7 +715,7 @@ export function FilesWorkspace(props: Props) {
                                                             </span>
                                                         )}
                                                     </span>
-                                                </button>
+                                                </button>}
                                             </td>
                                             <td>
                                                 {props.departments.find((d) => d.id === file.departmentId)?.name ?? file.department ?? "—"}
@@ -703,7 +732,7 @@ export function FilesWorkspace(props: Props) {
                                             <td className="numeric">{fileSize(file.sizeBytes)}</td>
                                             <td className="column-date">{formatDate(file.createdAt, true)}</td>
                                             <td>
-                                                <button
+                                                {!isUploadAttempt(file) && <button
                                                     className="icon-button"
                                                     aria-label={`ดูตัวอย่าง ${fileName(file)}`}
                                                     onClick={(e) => {
@@ -712,7 +741,7 @@ export function FilesWorkspace(props: Props) {
                                                     }}
                                                 >
                                                     <Eye aria-hidden="true" />
-                                                </button>
+                                                </button>}
                                             </td>
                                         </tr>
                                     ))}
@@ -721,23 +750,25 @@ export function FilesWorkspace(props: Props) {
                         </div>
                         <div className="files-mobile" aria-busy={loading}>
                             {items.map((file) => (
-                                <article className="file-card" key={file.id}>
-                                    <button className="filename" onClick={() => props.onFile(file)}>
+                                <article className={isUploadAttempt(file) ? "file-card upload-attempt-card" : "file-card"} key={file.id}>
+                                    {isUploadAttempt(file) ? (
+                                        <span className="filename"><FileKindIcon file={file} /><b>{fileName(file)}</b></span>
+                                    ) : <button className="filename" onClick={() => props.onFile(file)}>
                                         <FileKindIcon file={file} />
                                         <b>{fileName(file)}</b>
-                                    </button>
+                                    </button>}
                                     <p className="file-card-meta">
                                         {fileSize(file.sizeBytes)} ·{" "}
                                         {props.departments.find((d) => d.id === file.departmentId)?.name ?? "หน่วยงาน"}
                                     </p>
                                     <small>{formatDate(file.createdAt, true)}</small>
-                                    <button
+                                    {isUploadAttempt(file) ? <UploadAttemptActions file={file} onAction={openUploadAttempt} /> : <button
                                         className="icon-button secondary file-card-preview"
                                         aria-label={`ดูตัวอย่าง ${fileName(file)}`}
                                         onClick={() => props.onFile(file, true)}
                                     >
                                         <Eye aria-hidden="true" />
-                                    </button>
+                                    </button>}
                                 </article>
                             ))}
                         </div>
@@ -788,6 +819,21 @@ export function FilesWorkspace(props: Props) {
                         </div>
                     </form>
                 </DialogShell>
+            )}
+            {uploadAttempt && (
+                <UploadAttemptDialog
+                    api={api}
+                    file={uploadAttempt.file}
+                    action={uploadAttempt.action}
+                    onClose={() => setUploadAttempt(null)}
+                    fallbackFocus={() => input.current}
+                    onRefresh={() => void load()}
+                    onRemoved={() => {
+                        setItems((previous) => previous.filter((file) => file.id !== uploadAttempt.file.id));
+                        if (uploadAttempt.action === "discard") setFeedback("นำรายการออกแล้ว ระบบจะเก็บกวาดตามรอบ");
+                        void load();
+                    }}
+                />
             )}
             {departmentPicker && (
                 <DialogShell open title="เลือกหน่วยงานสำหรับอัปโหลด" dirty={false} onOpenChange={setDepartmentPicker}>

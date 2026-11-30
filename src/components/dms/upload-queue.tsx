@@ -8,6 +8,7 @@ import { errorText, fileSize } from "./model";
 import { Notice } from "./common";
 
 import { ScanProgress, scanPending, type ScanReceipt } from "./scan-progress";
+import { sendUpload } from "./send-upload";
 
 type Result = {
     file: File;
@@ -138,27 +139,18 @@ export function UploadQueue({
                             const file = rows[index].file;
                             update(index, { status: "sending", fileId: intent.fileId });
                             try {
-                                const response = await fetch(intent.signedUrl!, {
-                                    method: "PUT",
-                                    headers: {
-                                        "Content-Type": browserUploadMime(file),
-                                    },
-                                    body: file,
-                                });
-                                if (!response.ok) throw new Error("storage_send_failed");
-                                update(index, { status: "confirming" });
-                                const completed = await api<ScanReceipt & { sizeBytes?: number | string }>(
-                                    `/files/${intent.fileId}/complete`,
-                                    { method: "POST" },
+                                const completed = await sendUpload(
+                                    api, { fileId: intent.fileId!, signedUrl: intent.signedUrl! }, file,
+                                    () => update(index, { status: "confirming" }),
                                 );
                                 update(index, {
-                                    sizeBytes: String(completed.data.sizeBytes ?? file.size),
+                                    sizeBytes: String(completed.sizeBytes ?? file.size),
                                 });
-                                if (completed.data.scanId) {
-                                    update(index, { status: scanStatus(completed.data), scan: completed.data });
+                                if (completed.scanId) {
+                                    update(index, { status: scanStatus(completed), scan: completed });
                                     return;
                                 }
-                                if (completed.data.status !== "available") throw new Error("invalid_scan_status");
+                                if (completed.status !== "available") throw new Error("invalid_scan_status");
                                 if (scope.folderId) {
                                     try {
                                         await api(`/files/${intent.fileId}/metadata`, {
