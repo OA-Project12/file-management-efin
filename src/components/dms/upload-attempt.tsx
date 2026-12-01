@@ -1,13 +1,13 @@
 "use client";
 
-import { useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { FILE_ACCEPT, browserUploadMime } from "@/domain/files/file-validation";
 import type { FileStatusFilter, UploadAttemptStatus } from "@/domain/files/file-record";
 import { DialogClose, DialogShell } from "@/components/ui/dialog-shell";
 import { Notice } from "./common";
 import { errorText, fileName, type Api, type ApiError, type FileRow } from "./model";
-import { ScanProgress, type ScanReceipt } from "./scan-progress";
-import { sendUpload } from "./send-upload";
+import { ScanProgress, scanPending, type ScanReceipt } from "./scan-progress";
+import { completeUpload, sendUpload, type UploadCompletion } from "./send-upload";
 
 export const uploadStatusLabels: Record<FileStatusFilter, string> = {
     all: "ทั้งหมด",
@@ -18,6 +18,38 @@ export const uploadStatusLabels: Record<FileStatusFilter, string> = {
 
 export type UploadAttemptRow = FileRow & { status: UploadAttemptStatus };
 export type UploadAttemptAction = "retry" | "discard";
+export type OriginalUploadCheck =
+    | { state: "checking" }
+    | { state: "choose" | "retry" | "stale"; message: string }
+    | { state: "confirmed"; completion: UploadCompletion };
+
+export async function checkOriginalUpload(api: Api, fileId: string): Promise<OriginalUploadCheck> {
+    try {
+        const completion = await completeUpload(api, fileId);
+        if (completion?.status === "available" ||
+            (completion?.scanId && (scanPending(completion) || ["quarantined", "scan_failed"].includes(completion.status)))) {
+            return { state: "confirmed", completion };
+        }
+        throw new Error("Unexpected upload status");
+    } catch (cause) {
+        const error = cause as ApiError | undefined;
+        if (error?.status === 409 && error.code === "object_not_found") {
+            return { state: "choose", message: "ระบบยังไม่พบไฟล์เดิมในพื้นที่จัดเก็บ กรุณาเลือกไฟล์เพื่ออัปโหลดใหม่" };
+        }
+        if (error?.status === 410 && error.code === "upload_intent_expired") {
+            return { state: "choose", message: "คำขออัปโหลดเดิมหมดอายุแล้ว กรุณาเลือกไฟล์เพื่ออัปโหลดใหม่" };
+        }
+        if ([401, 403, 404, 413, 415].includes(error?.status ?? 0) ||
+            ["upload_not_pending", "upload_attempt_conflict", "upload_size_exceeds_reservation", "department_quota_exceeded"].includes(error?.code ?? "")) {
+            const message = error?.code === "upload_not_pending"
+                ? "สถานะการอัปโหลดเปลี่ยนแล้ว กรุณาตรวจรายการเอกสารล่าสุด"
+                : errorText(cause);
+            return { state: "stale", message };
+        }
+        return { state: "retry", message: errorText(cause) };
+    }
+}
+
 export function isUploadAttempt(file: FileRow): file is UploadAttemptRow {
     return file.status === "failed" || file.status === "pending_upload";
 }
@@ -26,12 +58,13 @@ export function UploadAttemptActions({ file, onAction }: {
     file: UploadAttemptRow;
     onAction: (file: UploadAttemptRow, action: UploadAttemptAction) => void;
 }) {
+    const uploadLabel = file.status === "pending_upload" ? "ดำเนินการอัปโหลดต่อ" : "อัปโหลดใหม่";
     return (
         <div className="upload-attempt-actions">
             <small className="upload-attempt-status" data-state={file.status}>{uploadStatusLabels[file.status]}</small>
             <div>
-                <button className="secondary" aria-label={`อัปโหลดใหม่ ${fileName(file)}`} onClick={() => onAction(file, "retry")}>
-                    อัปโหลดใหม่
+                <button className="secondary" aria-label={`${uploadLabel} ${fileName(file)}`} onClick={() => onAction(file, "retry")}>
+                    {uploadLabel}
                 </button>
                 <button className="danger-text" aria-label={`ลบรายการ ${fileName(file)}`} onClick={() => onAction(file, "discard")}>
                     ลบรายการ
@@ -41,10 +74,12 @@ export function UploadAttemptActions({ file, onAction }: {
     );
 }
 
-export function UploadAttemptDialog({ api, file, action, onClose, onRemoved, onRefresh, fallbackFocus }: {
+export function UploadAttemptDialog({ api, file, action, original, onCheckAgain, onClose, onRemoved, onRefresh, fallbackFocus }: {
     api: Api;
     file: UploadAttemptRow;
     action: UploadAttemptAction;
+    original?: OriginalUploadCheck;
+    onCheckAgain: () => void;
     onClose: () => void;
     onRemoved: () => void;
     onRefresh: () => void;
@@ -59,13 +94,28 @@ export function UploadAttemptDialog({ api, file, action, onClose, onRemoved, onR
     const [stale, setStale] = useState(false);
     const busy = useRef(false);
     const closeButton = useRef<HTMLButtonElement>(null);
+    const checkButton = useRef<HTMLButtonElement>(null);
+    const checkStatus = useRef<HTMLParagraphElement>(null);
+    const fileInput = useRef<HTMLInputElement>(null);
     const fileInputId = useId();
     const retry = action === "retry";
-    const title = retry ? "อัปโหลดใหม่" : "ลบรายการอัปโหลด";
+    const originalState = original?.state;
+    const checking = originalState === "checking";
+    const chooseFile = retry && (!original || originalState === "choose");
+    const confirmed = original?.state === "confirmed" ? original.completion : undefined;
+    const scan = receipt ?? (confirmed?.scanId ? confirmed : undefined);
+    const title = original ? "ดำเนินการอัปโหลดต่อ" : retry ? "อัปโหลดใหม่" : "ลบรายการอัปโหลด";
+
+    useEffect(() => {
+        if (originalState === "checking") checkStatus.current?.focus();
+        if (originalState === "choose") fileInput.current?.focus();
+        if (originalState === "retry") checkButton.current?.focus();
+        if (originalState === "confirmed" || originalState === "stale") closeButton.current?.focus();
+    }, [originalState]);
 
     async function submit(event: FormEvent) {
         event.preventDefault();
-        if (busy.current || replaced || stale || (retry && !selected)) return;
+        if (busy.current || replaced || stale || (retry && (!chooseFile || !selected))) return;
         busy.current = true;
         setError("");
         setStage(retry ? "กำลังเตรียมอัปโหลด" : "กำลังลบรายการ");
@@ -107,33 +157,39 @@ export function UploadAttemptDialog({ api, file, action, onClose, onRemoved, onR
     }
 
     return (
-        <DialogShell open title={title} size="confirm" dirty={false} busy={Boolean(stage)}
-            initialFocus="cancel" fallbackFocus={fallbackFocus} onOpenChange={(open) => { if (!open) onClose(); }}>
+        <DialogShell open title={title} size="confirm" dirty={false} busy={checking || Boolean(stage)}
+            initialFocus={checking ? undefined : "cancel"} fallbackFocus={fallbackFocus} onOpenChange={(open) => { if (!open) onClose(); }}>
             <h2>{title}</h2>
             <p className="upload-attempt-filename"><strong>{fileName(file)}</strong></p>
             <form onSubmit={(event) => void submit(event)}>
-                {retry && !replaced && (
+                {chooseFile && !replaced && (
                     <>
+                        {original?.state === "choose" && <Notice tone="warning">{original.message}</Notice>}
                         <p>{file.status === "pending_upload"
                             ? "เมื่อสร้างรายการใหม่แล้ว การอัปโหลดรอบเดิมจะถูกยกเลิก"
                             : "เลือกไฟล์จากเครื่องเพื่อส่งไปยังหน่วยงานและโฟลเดอร์เดิม"}</p>
                         <label htmlFor={fileInputId}>เลือกไฟล์ที่จะอัปโหลดใหม่</label>
-                        <input id={fileInputId} type="file" accept={FILE_ACCEPT} disabled={Boolean(stage) || stale}
+                        <input ref={fileInput} id={fileInputId} type="file" accept={FILE_ACCEPT} disabled={Boolean(stage) || stale}
                             onChange={(event) => { setSelected(event.target.files?.[0] ?? null); setError(""); }} />
                     </>
                 )}
                 {!retry && <p>รายการจะถูกนำออกจากหน้าเอกสาร ระบบจะเก็บกวาดไฟล์และคืนพื้นที่ที่จองไว้ตามรอบของ worker</p>}
+                {checking && <p ref={checkStatus} tabIndex={-1} role="status">กำลังตรวจไฟล์เดิม</p>}
                 {stage && <p role="status">{stage}</p>}
-                {receipt && <ScanProgress api={api} receipt={receipt} onResult={(result) => { setReceipt(result); onRefresh(); }} />}
-                {ready && <Notice tone="success">ไฟล์พร้อมใช้</Notice>}
+                {scan && <ScanProgress api={api} receipt={scan} onResult={(result) => { setReceipt(result); onRefresh(); }} />}
+                {(ready || (confirmed?.status === "available" && !scan)) && <Notice tone="success">ไฟล์พร้อมใช้</Notice>}
+                {(original?.state === "retry" || original?.state === "stale") && <Notice tone="danger">{original.message}</Notice>}
                 {error && <Notice tone="danger">{error}</Notice>}
                 <div className="dialog-actions">
                     <DialogClose asChild>
-                        <button ref={closeButton} type="button" className="secondary" disabled={Boolean(stage)} data-cancel>
-                            {replaced || stale ? "ปิด" : "ยกเลิก"}
+                        <button ref={closeButton} type="button" className="secondary" disabled={checking || Boolean(stage)} data-cancel>
+                            {replaced || stale || confirmed || originalState === "stale" ? "ปิด" : "ยกเลิก"}
                         </button>
                     </DialogClose>
-                    {!replaced && !stale && (
+                    {originalState === "retry" && (
+                        <button ref={checkButton} type="button" className="primary" onClick={onCheckAgain}>ตรวจอีกครั้ง</button>
+                    )}
+                    {!replaced && !stale && (!retry || chooseFile) && (
                         <button type="submit" className={retry ? "primary" : "danger"} disabled={Boolean(stage) || (retry && !selected)}>
                             {retry ? "เริ่มอัปโหลดใหม่" : "ยืนยันลบรายการ"}
                         </button>

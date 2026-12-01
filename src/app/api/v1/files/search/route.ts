@@ -7,7 +7,7 @@ import { PostgresFileRepository } from "@/infrastructure/database/postgres-file-
 import { accessibleDepartmentIds, departmentIdsForRole, hasDepartmentRole } from "@/application/auth/department-authorization";
 import { isFileStatusFilter } from "@/domain/files/file-record";
 import { createHash } from "node:crypto";
-import { normalizeFileSearchQuery,InvalidFileSearchQuery } from "@/domain/files/file-search-query";
+import { normalizeFileSearchQuery, InvalidFileSearchQuery } from "@/domain/files/file-search-query";
 
 const MAX_REQUEST_BODY_BYTES = 4096;
 const DEFAULT_PAGE_SIZE = 25;
@@ -67,7 +67,7 @@ async function readJsonBody(request: Request): Promise<ListFilesRequest | null> 
     }
 }
 
-type SearchCursor=FilePagePosition&{searchFingerprint?:string};
+type SearchCursor = FilePagePosition & { searchFingerprint?: string };
 function decodeCursor(value: unknown): SearchCursor | null | undefined {
     if (value === undefined || value === null || value === "") return null;
     if (typeof value !== "string" || value.length > 512 || !/^[A-Za-z0-9_-]+$/.test(value)) return undefined;
@@ -76,15 +76,19 @@ function decodeCursor(value: unknown): SearchCursor | null | undefined {
         const parsed: unknown = JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
         if (!parsed || typeof parsed !== "object") return undefined;
 
-        const cursor = parsed as { createdAt?: unknown; fileId?: unknown; searchFingerprint?:unknown };
+        const cursor = parsed as { createdAt?: unknown; fileId?: unknown; searchFingerprint?: unknown };
         if (typeof cursor.createdAt !== "string" || typeof cursor.fileId !== "string" || !UUID_PATTERN.test(cursor.fileId)) {
             return undefined;
         }
 
         const createdAt = new Date(cursor.createdAt);
         if (!Number.isFinite(createdAt.getTime()) || createdAt.toISOString() !== cursor.createdAt) return undefined;
-        if(cursor.searchFingerprint!==undefined&&(typeof cursor.searchFingerprint!=='string'||!/^[a-f0-9]{64}$/.test(cursor.searchFingerprint)))return undefined;
-        return { createdAt, fileId: cursor.fileId,searchFingerprint:cursor.searchFingerprint as string|undefined };
+        if (
+            cursor.searchFingerprint !== undefined &&
+            (typeof cursor.searchFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(cursor.searchFingerprint))
+        )
+            return undefined;
+        return { createdAt, fileId: cursor.fileId, searchFingerprint: cursor.searchFingerprint as string | undefined };
     } catch {
         return undefined;
     }
@@ -95,7 +99,7 @@ function encodeCursor(position: SearchCursor): string {
         JSON.stringify({
             createdAt: position.createdAt.toISOString(),
             fileId: position.fileId,
-            ...(position.searchFingerprint?{searchFingerprint:position.searchFingerprint}:{}),
+            ...(position.searchFingerprint ? { searchFingerprint: position.searchFingerprint } : {}),
         }),
     ).toString("base64url");
 }
@@ -134,7 +138,9 @@ async function handlePOST(request: Request): Promise<Response> {
         const canManageAttempts = includeAttempts && application.scopes.includes("files:write");
         const uploadEditorDepartmentIds = canManageAttempts ? departmentIdsForRole(application, "editor") : [];
         const uploadAdminDepartmentIds = canManageAttempts
-            ? (application.isTenantAdmin ? departmentIds : departmentIdsForRole(application, "admin"))
+            ? application.isTenantAdmin
+                ? departmentIds
+                : departmentIdsForRole(application, "admin")
             : [];
 
         const limit = body.limit === undefined ? DEFAULT_PAGE_SIZE : body.limit;
@@ -144,9 +150,16 @@ async function handlePOST(request: Request): Promise<Response> {
 
         const cursor = decodeCursor(body.cursor);
         if (cursor === undefined) return errorResponse("invalid_cursor", "cursor is invalid.", 400);
-        let q:string;
-        try{q=normalizeFileSearchQuery(body.q);}catch(error){
-            if(error instanceof InvalidFileSearchQuery)return errorResponse('invalid_search_query','q must be a string up to 200 characters and 10 whitespace-separated words.',400);
+        let q: string;
+        try {
+            q = normalizeFileSearchQuery(body.q);
+        } catch (error) {
+            if (error instanceof InvalidFileSearchQuery)
+                return errorResponse(
+                    "invalid_search_query",
+                    "q must be a string up to 200 characters and 10 whitespace-separated words.",
+                    400,
+                );
             throw error;
         }
         const folderId = body.folderId === undefined || body.folderId === null || body.folderId === "" ? undefined : body.folderId;
@@ -183,13 +196,33 @@ async function handlePOST(request: Request): Promise<Response> {
             );
         }
         const createdBefore = createdTo ? new Date(Date.parse(createdTo) + 86_400_000).toISOString() : undefined;
-        const searchFingerprint=(q || status !== undefined)?createHash('sha256').update(JSON.stringify([
-            application.tenantId,application.applicationId,ownerSubject,[application.userId?'user':'api_key',application.userId??application.keyId],Boolean(application.isTenantAdmin),
-            accessibleDepartmentIds(application).sort(),q,folderId??null,departmentId??null,typeof tag==='string'?tag.trim():null,
-            typeof contentType==='string'?contentType.toLowerCase():null,createdFrom??null,createdBefore??null,
-            ...(status === undefined ? [] : [status, [...uploadEditorDepartmentIds].sort(), [...uploadAdminDepartmentIds].sort()]),
-        ])).digest('hex'):undefined;
-        if(cursor&&cursor.searchFingerprint!==searchFingerprint)return errorResponse('invalid_cursor','cursor does not match the search criteria. Start from the first page.',400);
+        const searchFingerprint =
+            q || status !== undefined
+                ? createHash("sha256")
+                      .update(
+                          JSON.stringify([
+                              application.tenantId,
+                              application.applicationId,
+                              ownerSubject,
+                              [application.userId ? "user" : "api_key", application.userId ?? application.keyId],
+                              Boolean(application.isTenantAdmin),
+                              accessibleDepartmentIds(application).sort(),
+                              q,
+                              folderId ?? null,
+                              departmentId ?? null,
+                              typeof tag === "string" ? tag.trim() : null,
+                              typeof contentType === "string" ? contentType.toLowerCase() : null,
+                              createdFrom ?? null,
+                              createdBefore ?? null,
+                              ...(status === undefined
+                                  ? []
+                                  : [status, [...uploadEditorDepartmentIds].sort(), [...uploadAdminDepartmentIds].sort()]),
+                          ]),
+                      )
+                      .digest("hex")
+                : undefined;
+        if (cursor && cursor.searchFingerprint !== searchFingerprint)
+            return errorResponse("invalid_cursor", "cursor does not match the search criteria. Start from the first page.", 400);
 
         const listFiles = new ListFiles(new PostgresFileRepository());
         const rows = await listFiles.execute(
@@ -207,7 +240,7 @@ async function handlePOST(request: Request): Promise<Response> {
             cursor ?? undefined,
             {
                 status,
-                q:q||undefined,
+                q: q || undefined,
                 folderId: folderId as string | undefined,
                 departmentId: typeof departmentId === "string" ? departmentId : undefined,
                 tag: typeof tag === "string" ? tag.trim() : undefined,
@@ -220,7 +253,7 @@ async function handlePOST(request: Request): Promise<Response> {
         const hasMore = rows.length > limit;
         const items = hasMore ? rows.slice(0, limit) : rows;
         const last = items.at(-1);
-        const nextCursor = hasMore && last ? encodeCursor({ createdAt: last.createdAt, fileId: last.id,searchFingerprint }) : null;
+        const nextCursor = hasMore && last ? encodeCursor({ createdAt: last.createdAt, fileId: last.id, searchFingerprint }) : null;
 
         return Response.json({ data: { items, nextCursor } }, { headers: { "Cache-Control": "no-store" } });
     } catch (error) {

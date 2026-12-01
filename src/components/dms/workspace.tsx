@@ -24,7 +24,16 @@ import type { Api, ApiError, Department, FileRow, Folder, Scope } from "./model"
 import { canWrite, errorText, fileName, fileSize, formatDate, isDenied, roleLabel } from "./model";
 import { LoadingRows, Notice, StatePanel } from "./common";
 import { FolderExplorer } from "./shell";
-import { isUploadAttempt, UploadAttemptActions, UploadAttemptDialog, uploadStatusLabels, type UploadAttemptAction, type UploadAttemptRow } from "./upload-attempt";
+import {
+    checkOriginalUpload,
+    isUploadAttempt,
+    UploadAttemptActions,
+    UploadAttemptDialog,
+    uploadStatusLabels,
+    type OriginalUploadCheck,
+    type UploadAttemptAction,
+    type UploadAttemptRow,
+} from "./upload-attempt";
 
 type Filters = {
     q: string;
@@ -93,7 +102,12 @@ export function FilesWorkspace(props: Props) {
         [target, setTarget] = useState("");
     const [previousPositions, setPreviousPositions] = useState(false);
     const [status, setStatus] = useState<FileStatusFilter>("all");
-    const [uploadAttempt, setUploadAttempt] = useState<{ file: UploadAttemptRow; action: UploadAttemptAction } | null>(null);
+    const [uploadAttempt, setUploadAttempt] = useState<{
+        file: UploadAttemptRow;
+        action: UploadAttemptAction;
+        original?: OriginalUploadCheck;
+    } | null>(null);
+    const checkingUpload = useRef(false);
     const [explorerOpen, setExplorerOpen] = useState(false);
     const [actionsOpen, setActionsOpen] = useState(false);
     const [folderLoading, setFolderLoading] = useState(false),
@@ -110,10 +124,6 @@ export function FilesWorkspace(props: Props) {
         writers = props.writeAllowed ? props.departments.filter(canWrite) : [];
     const showUploadStatuses = scope.departmentId ? props.writeAllowed && canWrite(department) : writers.length > 0;
     const statusFilter = showUploadStatuses ? status : undefined;
-    function openUploadAttempt(file: UploadAttemptRow, action: UploadAttemptAction) {
-        setFeedback("");
-        setUploadAttempt({ file, action });
-    }
     const load = useCallback(
         async function run(next: string | null = null) {
             const id = ++serial.current;
@@ -121,11 +131,20 @@ export function FilesWorkspace(props: Props) {
             setError("");
             if (!next) {
                 const previous = previousSearch.current;
-                if (previous?.filters !== applied || previous.departmentId !== scope.departmentId ||
-                    previous.folderId !== scope.folderId || previous.status !== statusFilter) {
+                if (
+                    previous?.filters !== applied ||
+                    previous.departmentId !== scope.departmentId ||
+                    previous.folderId !== scope.folderId ||
+                    previous.status !== statusFilter
+                ) {
                     setItems([]);
                 }
-                previousSearch.current = { filters: applied, departmentId: scope.departmentId, folderId: scope.folderId, status: statusFilter };
+                previousSearch.current = {
+                    filters: applied,
+                    departmentId: scope.departmentId,
+                    folderId: scope.folderId,
+                    status: statusFilter,
+                };
                 setCursor(null);
             }
             try {
@@ -169,6 +188,27 @@ export function FilesWorkspace(props: Props) {
         },
         [api, scope.departmentId, scope.folderId, applied, statusFilter],
     );
+    async function checkUpload(file: UploadAttemptRow) {
+        if (checkingUpload.current) return;
+        checkingUpload.current = true;
+        setUploadAttempt({ file, action: "retry", original: { state: "checking" } });
+        try {
+            const original = await checkOriginalUpload(api, file.id);
+            setUploadAttempt({ file, action: "retry", original });
+            if (original.state === "confirmed") setItems((previous) => previous.filter((row) => row.id !== file.id));
+            if (original.state === "confirmed" || original.state === "stale") void load();
+        } finally {
+            checkingUpload.current = false;
+        }
+    }
+
+    function openUploadAttempt(file: UploadAttemptRow, action: UploadAttemptAction) {
+        if (uploadAttempt || checkingUpload.current) return;
+        setFeedback("");
+        if (action === "retry" && file.status === "pending_upload") void checkUpload(file);
+        else setUploadAttempt({ file, action });
+    }
+
     useEffect(() => {
         const timer = setTimeout(() => void load(), 0);
         return () => {
@@ -524,11 +564,18 @@ export function FilesWorkspace(props: Props) {
                 {showUploadStatuses && (
                     <label className="upload-status-filter">
                         สถานะเอกสาร
-                        <select value={status} onChange={(event) => {
-                            const value = event.target.value;
-                            if (isFileStatusFilter(value)) setStatus(value);
-                        }}>
-                            {fileStatusFilters.map((value) => <option key={value} value={value}>{uploadStatusLabels[value]}</option>)}
+                        <select
+                            value={status}
+                            onChange={(event) => {
+                                const value = event.target.value;
+                                if (isFileStatusFilter(value)) setStatus(value);
+                            }}
+                        >
+                            {fileStatusFilters.map((value) => (
+                                <option key={value} value={value}>
+                                    {uploadStatusLabels[value]}
+                                </option>
+                            ))}
                         </select>
                     </label>
                 )}
@@ -683,39 +730,48 @@ export function FilesWorkspace(props: Props) {
                                             key={file.id}
                                             className={isUploadAttempt(file) ? "upload-attempt-row" : "file-row"}
                                             data-selected={file.id === props.selectedFileId || undefined}
-                                            onClick={isUploadAttempt(file) ? undefined : (event) => {
-                                                event.currentTarget.querySelector<HTMLButtonElement>(".filename")?.focus();
-                                                props.onFile(file);
-                                            }}
+                                            onClick={
+                                                isUploadAttempt(file)
+                                                    ? undefined
+                                                    : (event) => {
+                                                          event.currentTarget.querySelector<HTMLButtonElement>(".filename")?.focus();
+                                                          props.onFile(file);
+                                                      }
+                                            }
                                         >
                                             <td>
                                                 {isUploadAttempt(file) ? (
                                                     <>
-                                                        <span className="filename"><FileKindIcon file={file} /><b>{fileName(file)}</b></span>
+                                                        <span className="filename">
+                                                            <FileKindIcon file={file} />
+                                                            <b>{fileName(file)}</b>
+                                                        </span>
                                                         <UploadAttemptActions file={file} onAction={openUploadAttempt} />
                                                     </>
-                                                ) : <button
-                                                    className="filename"
-                                                    onClick={(e) => {
-                                                        e.stopPropagation();
-                                                        props.onFile(file);
-                                                    }}
-                                                >
-                                                    <FileKindIcon file={file} />
-                                                    <span>
-                                                        <b>{fileName(file)}</b>
-                                                        {file.originalName && file.originalName !== fileName(file) && (
-                                                            <small>{file.originalName}</small>
-                                                        )}
-                                                        <span className="sr-only">ประเภท {fileKind(file)}</span>
-                                                        {file.tags && file.tags.length > 0 && (
-                                                            <span className="file-inline-tags">
-                                                                {file.tags.slice(0, 3).join(" · ")}
-                                                                {file.tags.length > 3 ? ` +${file.tags.length - 3}` : ""}
-                                                            </span>
-                                                        )}
-                                                    </span>
-                                                </button>}
+                                                ) : (
+                                                    <button
+                                                        className="filename"
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            props.onFile(file);
+                                                        }}
+                                                    >
+                                                        <FileKindIcon file={file} />
+                                                        <span>
+                                                            <b>{fileName(file)}</b>
+                                                            {file.originalName && file.originalName !== fileName(file) && (
+                                                                <small>{file.originalName}</small>
+                                                            )}
+                                                            <span className="sr-only">ประเภท {fileKind(file)}</span>
+                                                            {file.tags && file.tags.length > 0 && (
+                                                                <span className="file-inline-tags">
+                                                                    {file.tags.slice(0, 3).join(" · ")}
+                                                                    {file.tags.length > 3 ? ` +${file.tags.length - 3}` : ""}
+                                                                </span>
+                                                            )}
+                                                        </span>
+                                                    </button>
+                                                )}
                                             </td>
                                             <td>
                                                 {props.departments.find((d) => d.id === file.departmentId)?.name ?? file.department ?? "—"}
@@ -732,16 +788,18 @@ export function FilesWorkspace(props: Props) {
                                             <td className="numeric">{fileSize(file.sizeBytes)}</td>
                                             <td className="column-date">{formatDate(file.createdAt, true)}</td>
                                             <td>
-                                                {!isUploadAttempt(file) && <button
-                                                    className="icon-button"
-                                                    aria-label={`ดูตัวอย่าง ${fileName(file)}`}
-                                                    onClick={(e) => {
-                                                        e.stopPropagation();
-                                                        props.onFile(file, true);
-                                                    }}
-                                                >
-                                                    <Eye aria-hidden="true" />
-                                                </button>}
+                                                {!isUploadAttempt(file) && (
+                                                    <button
+                                                        className="icon-button"
+                                                        aria-label={`ดูตัวอย่าง ${fileName(file)}`}
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            props.onFile(file, true);
+                                                        }}
+                                                    >
+                                                        <Eye aria-hidden="true" />
+                                                    </button>
+                                                )}
                                             </td>
                                         </tr>
                                     ))}
@@ -752,23 +810,32 @@ export function FilesWorkspace(props: Props) {
                             {items.map((file) => (
                                 <article className={isUploadAttempt(file) ? "file-card upload-attempt-card" : "file-card"} key={file.id}>
                                     {isUploadAttempt(file) ? (
-                                        <span className="filename"><FileKindIcon file={file} /><b>{fileName(file)}</b></span>
-                                    ) : <button className="filename" onClick={() => props.onFile(file)}>
-                                        <FileKindIcon file={file} />
-                                        <b>{fileName(file)}</b>
-                                    </button>}
+                                        <span className="filename">
+                                            <FileKindIcon file={file} />
+                                            <b>{fileName(file)}</b>
+                                        </span>
+                                    ) : (
+                                        <button className="filename" onClick={() => props.onFile(file)}>
+                                            <FileKindIcon file={file} />
+                                            <b>{fileName(file)}</b>
+                                        </button>
+                                    )}
                                     <p className="file-card-meta">
                                         {fileSize(file.sizeBytes)} ·{" "}
                                         {props.departments.find((d) => d.id === file.departmentId)?.name ?? "หน่วยงาน"}
                                     </p>
                                     <small>{formatDate(file.createdAt, true)}</small>
-                                    {isUploadAttempt(file) ? <UploadAttemptActions file={file} onAction={openUploadAttempt} /> : <button
-                                        className="icon-button secondary file-card-preview"
-                                        aria-label={`ดูตัวอย่าง ${fileName(file)}`}
-                                        onClick={() => props.onFile(file, true)}
-                                    >
-                                        <Eye aria-hidden="true" />
-                                    </button>}
+                                    {isUploadAttempt(file) ? (
+                                        <UploadAttemptActions file={file} onAction={openUploadAttempt} />
+                                    ) : (
+                                        <button
+                                            className="icon-button secondary file-card-preview"
+                                            aria-label={`ดูตัวอย่าง ${fileName(file)}`}
+                                            onClick={() => props.onFile(file, true)}
+                                        >
+                                            <Eye aria-hidden="true" />
+                                        </button>
+                                    )}
                                 </article>
                             ))}
                         </div>
@@ -825,6 +892,8 @@ export function FilesWorkspace(props: Props) {
                     api={api}
                     file={uploadAttempt.file}
                     action={uploadAttempt.action}
+                    original={uploadAttempt.original}
+                    onCheckAgain={() => void checkUpload(uploadAttempt.file)}
                     onClose={() => setUploadAttempt(null)}
                     fallbackFocus={() => input.current}
                     onRefresh={() => void load()}

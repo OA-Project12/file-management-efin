@@ -149,7 +149,13 @@ async function authenticateUserToken(request: Request, token: string): Promise<A
         (path === "/api/v1/me" ? request.headers.get("X-DMS-Session-Activity") === "1" : !path.includes("/scan-jobs/"));
 
     const pool = getDatabasePool();
-    const membership = await pool.query<{ tenant_id: string; is_admin: boolean; status: string; session_valid: boolean | null; session_not_before: string | null }>(
+    const membership = await pool.query<{
+        tenant_id: string;
+        is_admin: boolean;
+        status: string;
+        session_valid: boolean | null;
+        session_not_before: string | null;
+    }>(
         `select tu.tenant_id, tu.is_admin, tu.status, tu.session_not_before,
             case when tu.status = 'active' then
               filesvc.check_dms_session($3, tu.user_id, a.id, tu.session_not_before, $4 and not tu.is_admin)
@@ -173,20 +179,23 @@ async function authenticateUserToken(request: Request, token: string): Promise<A
         // the live session must retain its verified TOTP factor after IT resets.
         let mfaValid: boolean;
         try {
-            const result = await pool.query<{ valid: boolean }>(
-                "select filesvc.check_dms_mfa_session($1, $2, $3) as valid",
-                [sessionId, userId, applicationId],
-            );
+            const result = await pool.query<{ valid: boolean }>("select filesvc.check_dms_mfa_session($1, $2, $3) as valid", [
+                sessionId,
+                userId,
+                applicationId,
+            ]);
             mfaValid = result.rows[0]?.valid === true;
         } catch {
             throw new SecurityError("mfa_verification_unavailable", 503);
         }
         if (data?.claims?.aal !== "aal2" || !mfaValid) throw new SecurityError("mfa_required", 403);
         if (countsAsActivity) {
-            const result = await pool.query<{ valid: boolean }>(
-                "select filesvc.check_dms_session($1, $2, $3, $4, true) as valid",
-                [sessionId, userId, applicationId, member.session_not_before],
-            );
+            const result = await pool.query<{ valid: boolean }>("select filesvc.check_dms_session($1, $2, $3, $4, true) as valid", [
+                sessionId,
+                userId,
+                applicationId,
+                member.session_not_before,
+            ]);
             if (!result.rows[0]?.valid) {
                 sessionDenials.set(request, "session_expired");
                 return null;
