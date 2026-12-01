@@ -25,7 +25,7 @@ let scanConcurrency;
 try {
     scanConcurrency = readScanConcurrency();
 } catch {
-    logger.error("MALWARE_SCAN_CONCURRENCY must be an integer from 1 to 4.", { code: "scan_concurrency_invalid" });
+    logger.error("MALWARE_SCAN_CONCURRENCY must be an integer from 1 to 10.", { code: "scan_concurrency_invalid" });
     process.exit(1);
 }
 
