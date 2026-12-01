@@ -26,6 +26,9 @@ type Intent = {
     signedUrl?: string;
     error?: { code?: string };
 };
+
+const UPLOAD_CONCURRENCY = 4;
+
 const labels: Record<Result["status"], string> = {
     waiting: "รอดำเนินการ",
     preparing: "กำลังเตรียมอัปโหลด",
@@ -133,9 +136,9 @@ export function UploadQueue({
                     }
                     return [{ index, intent }];
                 });
-                for (let offset = 0; offset < ready.length; offset += 3)
+                for (let offset = 0; offset < ready.length; offset += UPLOAD_CONCURRENCY)
                     await Promise.all(
-                        ready.slice(offset, offset + 3).map(async ({ index, intent }) => {
+                        ready.slice(offset, offset + UPLOAD_CONCURRENCY).map(async ({ index, intent }) => {
                             const file = rows[index].file;
                             update(index, { status: "sending", fileId: intent.fileId });
                             try {
