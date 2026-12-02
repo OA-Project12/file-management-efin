@@ -18,13 +18,15 @@ export function AuthScreen({
     error?: string;
     onSignOut?: () => void;
 }) {
-    const [email, setEmail] = useState(""),
-        [password, setPassword] = useState(""),
-        [show, setShow] = useState(false),
+    const [show, setShow] = useState(false),
         [busy, setBusy] = useState(false);
-    async function submit(event: FormEvent) {
+    async function submit(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
         if (busy) return;
+        const form = new FormData(event.currentTarget);
+        const email = form.get("username");
+        const password = form.get("password");
+        if (typeof email !== "string" || typeof password !== "string") return;
         setBusy(true);
         try {
             await onLogin?.(email.trim(), password);
@@ -41,11 +43,10 @@ export function AuthScreen({
                         <label htmlFor="login-email">อีเมล</label>
                         <Input
                             id="login-email"
+                            name="username"
                             type="email"
-                            autoComplete="email"
+                            autoComplete="username"
                             placeholder="กรอกอีเมล"
-                            value={email}
-                            onChange={(e) => setEmail(e.target.value)}
                             required
                             disabled={busy}
                         />
@@ -53,11 +54,10 @@ export function AuthScreen({
                         <div className="password-control">
                             <Input
                                 id="login-password"
+                                name="password"
                                 type={show ? "text" : "password"}
                                 autoComplete="current-password"
                                 placeholder="กรอกรหัสผ่าน"
-                                value={password}
-                                onChange={(e) => setPassword(e.target.value)}
                                 required
                                 disabled={busy}
                             />
