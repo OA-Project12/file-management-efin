@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Notice } from "@/components/dms/common";
 import { AuthFrame } from "@/components/dms/auth-frame";
+import { LoadingSkeleton } from "@/components/dms/loading";
 import { createRecoveryAuth, getBrowserAuth } from "@/lib/browser-auth";
 import { MfaChallenge } from "@/components/dms/mfa-challenge";
 
@@ -196,9 +197,11 @@ export default function ResetPasswordPage() {
 
     return (
         <AuthFrame title="ตั้งรหัสผ่านใหม่">
-            {phase === "checking" && <p role="status">กำลังเปิดลิงก์ตั้งรหัสผ่าน…</p>}
+            {phase === "checking" && <LoadingSkeleton layout="form" rows={2} label="กำลังเปิดลิงก์ตั้งรหัสผ่าน…" />}
             {phase === "mfa-check" && <>
-                <p role="status">ตรวจสอบ MFA ก่อนตั้งรหัสผ่านใหม่</p>
+                {busy ? <LoadingSkeleton layout="form" rows={1} label="กำลังตรวจสอบ MFA…" /> : (
+                    <p>ตรวจสอบ MFA ก่อนตั้งรหัสผ่านใหม่</p>
+                )}
                 {message && <Notice tone="danger">{message}</Notice>}
                 <Button disabled={busy} onClick={() => void retryMfaCheck()}>ตรวจสอบอีกครั้ง</Button>
             </>}

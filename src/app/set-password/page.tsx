@@ -6,6 +6,7 @@ import { getBrowserAuth } from "@/lib/browser-auth";
 import { Input } from "@/components/ui/input";
 import { Notice } from "@/components/dms/common";
 import { AuthFrame } from "@/components/dms/auth-frame";
+import { LoadingSkeleton } from "@/components/dms/loading";
 import {
   NavigationGuardProvider,
   useUnsavedChanges,
@@ -99,7 +100,7 @@ function SetPassword() {
   return (
     <AuthFrame title="ตั้งรหัสผ่าน">
         {phase === "checking" ? (
-          <p role="status">กำลังตรวจสอบคำเชิญ…</p>
+          <LoadingSkeleton layout="form" rows={2} label="กำลังตรวจสอบคำเชิญ…" />
         ) : phase === "invalid" ? (
           <>
             <Notice tone="warning">

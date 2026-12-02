@@ -2,7 +2,8 @@
 import { invalidateRequest } from "@/components/dms/model";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { DialogClose, DialogShell } from "@/components/ui/dialog-shell";
-import { CopyButton, LoadingRows, Notice, StatePanel } from "./common";
+import { CopyButton, Notice, StatePanel } from "./common";
+import { LoadingSkeleton, UpdatingStatus } from "./loading";
 import type { Api, Department, Role } from "./model";
 import { errorText, formatDate, isDenied, roleLabel } from "./model";
 import { useNavigationGuard, useUnsavedChanges } from "./navigation-guard";
@@ -40,6 +41,7 @@ export function ApiKeys({ api, departments, onNotice }: { api: Api; departments:
     const load = useCallback(async () => {
         const id = ++serial.current;
         setLoading(true);
+        setError("");
         try {
             const response = await api<{ items: Key[] }>("/keys");
             if (id === serial.current) {
@@ -50,7 +52,10 @@ export function ApiKeys({ api, departments, onNotice }: { api: Api; departments:
         } catch (cause) {
             if (id === serial.current) {
                 setError(errorText(cause));
-                if (isDenied(cause)) setItems([]);
+                if (isDenied(cause)) {
+                    setItems([]);
+                    setCheckedAt(0);
+                }
             }
             return false;
         } finally {
@@ -227,12 +232,12 @@ export function ApiKeys({ api, departments, onNotice }: { api: Api; departments:
                     </div>
                 </form>
             )}
-            {loading && !items.length ? (
-                <LoadingRows label="กำลังโหลด API key…" />
-            ) : !items.length && !error ? (
+            {loading && !checkedAt ? (
+                <LoadingSkeleton label="กำลังโหลด API key…" layout="table" columns={5} />
+            ) : !items.length && checkedAt ? (
                 <StatePanel title="ยังไม่มี API key" />
-            ) : (
-                <div className="table-box stack-table">
+            ) : items.length > 0 && (
+                <div className="table-box stack-table" aria-busy={loading}>
                     <table>
                         <thead>
                             <tr>
@@ -282,16 +287,12 @@ export function ApiKeys({ api, departments, onNotice }: { api: Api; departments:
                     </table>
                 </div>
             )}
-            <button
-                className="secondary"
-                disabled={loading}
-                onClick={() => {
-                    setError("");
-                    void load();
-                }}
-            >
-                รีเฟรชคีย์
-            </button>
+            <div className="actions">
+                <button className="secondary" disabled={loading} onClick={() => void load()}>
+                    {error && !checkedAt ? "ลองใหม่" : "รีเฟรชคีย์"}
+                </button>
+                <UpdatingStatus active={Boolean(checkedAt) && loading} />
+            </div>
             {secret && (
                 <DialogShell
                     open

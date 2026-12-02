@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { AnnotationMode, getDocument, PDFWorker, VerbosityLevel, version } from "pdfjs-dist";
 import type { PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 import type { PreviewFailure } from "./preview-content";
+import { LoadingSkeleton } from "./loading";
 
 const MAX_CANVAS_PIXELS = 8_000_000;
 const MAX_CANVAS_SIDE = 4096;
@@ -19,6 +20,7 @@ export default function PdfPreview({ bytes, onError }: { bytes: Uint8Array<Array
     const viewportElement = useRef<HTMLDivElement>(null);
     const canvas = useRef<HTMLCanvasElement>(null);
     const renderKey = `${page}:${zoom}:${fitWidth}`;
+    const rendering = !pdf || renderedPage !== renderKey;
 
     useEffect(() => {
         let active = true;
@@ -160,13 +162,13 @@ export default function PdfPreview({ bytes, onError }: { bytes: Uint8Array<Array
                     </button>
                 </div>
             )}
-            {(!pdf || renderedPage !== renderKey) && <p role="status">กำลังเปิดหน้า PDF…</p>}
             <div className="pdf-preview-viewport" ref={viewportElement} tabIndex={0} role="region" aria-label="หน้าเอกสาร PDF">
+                {rendering && <LoadingSkeleton layout="preview" label="กำลังเปิดหน้า PDF…" />}
                 {pdf && fitWidth > 0 && (
                     <canvas
                         key={renderKey}
                         ref={canvas}
-                        style={{ visibility: renderedPage === renderKey ? "visible" : "hidden" }}
+                        style={rendering ? { visibility: "hidden", position: "absolute" } : undefined}
                         role="img"
                         aria-label={`PDF หน้า ${page} จาก ${pdf.numPages}`}
                     />

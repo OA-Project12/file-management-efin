@@ -221,7 +221,7 @@ function DmsApplication() {
                 />
             ) : tab === "users" && identity.isTenantAdmin ? (
                 <AdminUsers
-                    key={usersRevision}
+                    revision={usersRevision}
                     api={api}
                     departments={identity.departments}
                     onNotice={setNotice}

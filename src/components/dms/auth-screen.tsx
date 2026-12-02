@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Notice } from "./common";
 import { AuthFrame } from "./auth-frame";
+import { LoadingSkeleton } from "./loading";
 
 export function AuthScreen({
     checking,
@@ -37,7 +38,7 @@ export function AuthScreen({
     return (
         <AuthFrame title={checking ? "กำลังตรวจสอบการเข้าสู่ระบบ" : "เข้าสู่ระบบ"}>
                 {checking ? (
-                    <p role="status">กำลังตรวจสอบ session และสิทธิ์เข้าถึง…</p>
+                    <LoadingSkeleton layout="form" rows={2} label="กำลังตรวจสอบการเข้าสู่ระบบ…" />
                 ) : (
                     <form onSubmit={(event) => void submit(event)}>
                         <label htmlFor="login-email">อีเมล</label>

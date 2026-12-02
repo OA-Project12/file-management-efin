@@ -5,7 +5,8 @@ import { FileText, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import { DialogClose, DialogShell } from "@/components/ui/dialog-shell";
 import type { Api, Department, FileRow } from "./model";
 import { canWrite, errorText, fileName, formatDate, isDenied } from "./model";
-import { FullName, LoadingRows, Notice, StatePanel } from "./common";
+import { FullName, Notice, StatePanel } from "./common";
+import { LoadingSkeleton, UpdatingStatus } from "./loading";
 import { ScanProgress, scanPending, type ScanReceipt } from "./scan-progress";
 import { useUnsavedChanges } from "./navigation-guard";
 
@@ -28,10 +29,18 @@ export function Trash({
     onRefresh: () => void;
     onNotice: (message: string) => void;
 }) {
-    const [items, setItems] = useState<FileRow[]>([]),
-        [cursor, setCursor] = useState<string | null>(null),
-        [loading, setLoading] = useState(true),
-        [error, setError] = useState("");
+    const [results, setItems] = useState<FileRow[]>([]),
+        [nextCursor, setCursor] = useState<string | null>(null),
+        [request, setRequest] = useState<"load" | "more" | null>("load"),
+        [requestDepartment, setRequestDepartment] = useState<string | null>(null),
+        [resultsDepartment, setResultsDepartment] = useState<string | null>(null),
+        [requestError, setError] = useState("");
+    const hasResults = requestDepartment === departmentId && resultsDepartment === departmentId;
+    const items = hasResults ? results : [];
+    const cursor = hasResults ? nextCursor : null;
+    const error = requestDepartment === departmentId ? requestError : "";
+    const loading = requestDepartment !== departmentId || request !== null;
+    const loadingMore = requestDepartment === departmentId && request === "more";
     const [busy, setBusy] = useState<string | null>(null),
         [selected, setSelected] = useState<FileRow | null>(null),
         [receipts, setReceipts] = useState<string[]>([]);
@@ -42,12 +51,10 @@ export function Trash({
     const load = useCallback(
         async (next: string | null = null) => {
             const id = ++serial.current;
-            setLoading(true);
+            setRequestDepartment(departmentId);
+            setRequest(next ? "more" : "load");
+            setResultsDepartment((current) => current === departmentId ? current : null);
             setError("");
-            if (!next) {
-                setItems([]);
-                setCursor(null);
-            }
             try {
                 const query = new URLSearchParams({ limit: "25" });
                 if (departmentId) query.set("departmentId", departmentId);
@@ -57,6 +64,7 @@ export function Trash({
                     nextCursor: string | null;
                 }>(`/files/trash?${query}`);
                 if (id === serial.current) {
+                    setResultsDepartment(departmentId);
                     setItems((previous) =>
                         next
                             ? [...previous, ...response.data.items.filter((row) => !previous.some((old) => old.id === row.id))]
@@ -69,13 +77,14 @@ export function Trash({
                 if (id === serial.current) {
                     setError(errorText(cause));
                     if (isDenied(cause)) {
+                        setResultsDepartment(null);
                         setItems([]);
                         setCursor(null);
                     }
                 }
                 return false;
             } finally {
-                if (id === serial.current) setLoading(false);
+                if (id === serial.current) setRequest(null);
             }
         },
         [api, departmentId],
@@ -160,6 +169,7 @@ export function Trash({
                     <p>เอกสารในถังขยะยังใช้พื้นที่จัดเก็บ · เวลาไทย (UTC+7)</p>
                 </div>
                 <div className="actions">
+                    <UpdatingStatus active={hasResults && loading && !loadingMore} />
                     <button className="secondary" onClick={onBack}>
                         กลับไปไฟล์
                     </button>
@@ -199,12 +209,12 @@ export function Trash({
                     </button>
                 </Notice>
             )}
-            {loading && !items.length ? (
-                <LoadingRows label="กำลังโหลดถังขยะ…" />
-            ) : !error && !items.length ? (
+            {loading && !hasResults ? (
+                <LoadingSkeleton label="กำลังโหลดถังขยะ…" layout="table" columns={5} />
+            ) : hasResults && !items.length ? (
                 <StatePanel title="ถังขยะว่าง">เอกสารที่ย้ายเข้าถังขยะและคุณมีสิทธิ์จะปรากฏที่นี่</StatePanel>
             ) : null}
-            <div className="table-box stack-table" aria-busy={loading}>
+            {items.length > 0 && <div className="table-box stack-table" aria-busy={loading}>
                 <table>
                     <thead>
                         <tr>
@@ -233,12 +243,12 @@ export function Trash({
                         ))}
                     </tbody>
                 </table>
-            </div>
+            </div>}
             <div className="pagination-footer">
-                <p role="status">แสดง {items.length} รายการที่โหลดแล้ว</p>
+                <p role="status">{hasResults && `แสดง ${items.length} รายการที่โหลดแล้ว`}</p>
                 {cursor && (
                     <button className="secondary" disabled={loading} onClick={() => void load(cursor)}>
-                        โหลดเพิ่ม
+                        {loadingMore ? "กำลังโหลดเพิ่ม…" : "โหลดเพิ่ม"}
                     </button>
                 )}
             </div>

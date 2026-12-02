@@ -1,7 +1,6 @@
 "use client";
 import { useState, type ReactNode } from "react";
 import { AlertCircle, CheckCircle2, FileText, Info, X } from "lucide-react";
-import { Skeleton } from "@/components/ui/skeleton";
 import { DialogShell } from "@/components/ui/dialog-shell";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Empty, EmptyHeader, EmptyTitle, EmptyDescription } from "@/components/ui/empty";
@@ -58,16 +57,6 @@ export function StatePanel({
             <h2>{title}</h2>
             {children && <p>{children}</p>}
             {action}
-        </div>
-    );
-}
-export function LoadingRows({ label = "กำลังโหลดเอกสาร…" }: { label?: string }) {
-    return (
-        <div className="loading-rows" role="status">
-            <span className="sr-only">{label}</span>
-            {[0, 1, 2].map((i) => (
-                <Skeleton key={i} className="h-16 w-full" />
-            ))}
         </div>
     );
 }

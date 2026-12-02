@@ -5,6 +5,7 @@ import { Building2, ChevronDown, ChevronRight, Files, FolderClosed, LogOut, Sett
 import { DialogClose, DialogShell } from "@/components/ui/dialog-shell";
 import type { Api, Department, Folder, Identity, Scope, Tab } from "./model";
 import { errorText, roleLabel, isDenied, invalidateRequest } from "./model";
+import { LoadingSkeleton, UpdatingStatus } from "./loading";
 
 export function useMediaQuery(query: string) {
     const subscribe = useCallback((callback: () => void) => {
@@ -282,7 +283,7 @@ function FolderBranch({
     const [folders, setFolders] = useState<Folder[] | null>(null),
         [error, setError] = useState("");
     const [open, setOpen] = useState<string[]>([]);
-    const [loading, setLoading] = useState(false);
+    const [loading, setLoading] = useState(true);
     const serial = useRef(0);
     const load = useCallback(async () => {
         const request = ++serial.current;
@@ -319,7 +320,9 @@ function FolderBranch({
     }, [load, revision]);
     return (
         <div className="tree-children">
-            {loading && <p role="status">กำลังโหลดโฟลเดอร์…</p>}
+            {loading && folders === null ? (
+                <LoadingSkeleton layout="folders" rows={1} label="กำลังโหลดโฟลเดอร์ย่อย…" />
+            ) : <UpdatingStatus active={loading} />}
             {error && (
                 <p role="alert">
                     {error}
@@ -328,7 +331,7 @@ function FolderBranch({
                     </button>
                 </p>
             )}
-            {folders?.length === 0 && <p className="muted">ไม่มีโฟลเดอร์ย่อย</p>}
+            {!error && folders?.length === 0 && <p className="muted">ไม่มีโฟลเดอร์ย่อย</p>}
             {folders?.map((folder) => (
                 <div key={folder.id}>
                     <div className="tree-line">

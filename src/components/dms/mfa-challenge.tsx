@@ -5,6 +5,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Notice } from "./common";
+import { LoadingSkeleton } from "./loading";
 
 type Factor = { id: string; friendly_name?: string };
 type Phase = "loading" | "enroll" | "verify" | "verified" | "error";
@@ -119,7 +120,7 @@ export function MfaChallenge({ auth, onVerified, onCancel, allowEnroll = true }:
 
     return (
         <section className="mfa-flow" aria-label="ยืนยันตัวตนสองขั้นตอน" aria-busy={busy}>
-            {phase === "loading" && <p role="status">กำลังตรวจอุปกรณ์ยืนยันตัวตน…</p>}
+            {phase === "loading" && <LoadingSkeleton layout="form" rows={1} label="กำลังตรวจอุปกรณ์ยืนยันตัวตน…" />}
             {phase === "enroll" && <>
                 <p>ตั้งค่าแอป Authenticator เพื่อยืนยันตัวตนก่อนเข้าถึงข้อมูลด้วยบัญชีผู้ดูแลองค์กร</p>
                 <Notice tone="warning">การยืนยันการตั้งค่า MFA อาจทำให้บัญชีนี้ต้องเข้าสู่ระบบใหม่บนอุปกรณ์อื่น</Notice>
@@ -152,7 +153,9 @@ export function MfaChallenge({ auth, onVerified, onCancel, allowEnroll = true }:
                 <Button className="auth-submit" type="submit" disabled={busy}>{busy ? "กำลังยืนยัน…" : "ยืนยันรหัส"}</Button>
             </form>}
             {phase === "verified" && <>
-                <p role="status">ยืนยัน MFA แล้ว กำลังตรวจสิทธิ์เข้าใช้งาน</p>
+                {busy ? <LoadingSkeleton layout="form" rows={1} label="กำลังตรวจสิทธิ์เข้าใช้งาน…" /> : (
+                    <p>ยืนยัน MFA แล้ว สามารถตรวจสิทธิ์เข้าใช้งานอีกครั้งได้</p>
+                )}
                 <Button className="auth-submit" disabled={busy} onClick={() => void run(onVerified)}>ตรวจสิทธิ์อีกครั้ง</Button>
             </>}
             {message && <div id="mfa-message"><Notice tone="danger">{message}</Notice></div>}

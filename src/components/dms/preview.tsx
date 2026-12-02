@@ -6,12 +6,13 @@ import { Download, Eye, RefreshCw } from "lucide-react";
 import type { Api } from "./model";
 import { errorText, isDenied } from "./model";
 import { Notice } from "./common";
+import { LoadingSkeleton } from "./loading";
 import { PREVIEW_URL_TTL_SECONDS } from "@/domain/files/preview-policy";
 import { loadPreviewContent, PreviewError, previewFailureText, type PreviewFailure } from "./preview-content";
 
 const PdfPreview = dynamic(() => import("./pdf-preview"), {
     ssr: false,
-    loading: () => <p role="status">กำลังโหลดตัวอ่าน PDF…</p>,
+    loading: () => <LoadingSkeleton layout="preview" label="กำลังโหลดตัวอ่าน PDF…" />,
 });
 
 const PREVIEW_FETCH_TIMEOUT_MS = 20_000;
@@ -91,7 +92,7 @@ export function SignedPreview({ grant, title, onRenew, onDownload, busy }: {
     return (
         <div className="content-preview">
             <p className="muted">URL มีอายุ 5 นาที · การเปิดนี้ไม่ใช่หลักฐานการอ่านเอกสาร</p>
-            {!content && <p role="status">กำลังเปิดตัวอย่าง…</p>}
+            {!content && <LoadingSkeleton layout="preview" label="กำลังเปิดตัวอย่าง…" />}
             {content?.kind === "text" && <pre className="text-preview">{content.text}</pre>}
             {content?.kind === "image" && (
                 <picture>
@@ -158,6 +159,7 @@ export function FilePreview({
             invalidateRequest(serial);
         };
     }, [autoOpen, load]);
+    const pending = busy || (autoOpen && !grant && !error);
     return (
         <section className="preview-region" aria-label="ตัวอย่างเอกสาร">
             {error && <Notice tone="warning">{error}</Notice>}
@@ -165,10 +167,17 @@ export function FilePreview({
                 <SignedPreview key={grant.signedUrl} grant={grant} title={title} onRenew={() => void load()}
                     onDownload={onDownload} busy={downloadBusy} />
             ) : (
-                <button className="secondary" disabled={busy} onClick={() => void load()}>
-                    <Eye aria-hidden="true" />
-                    {busy ? "กำลังเตรียมตัวอย่าง…" : error ? "ขอ URL ดูตัวอย่างใหม่" : "ดูตัวอย่าง"}
-                </button>
+                <>
+                    {(!autoOpen || !pending) && (
+                        <button className="secondary" aria-disabled={pending || undefined} onClick={() => {
+                            if (!pending) void load();
+                        }}>
+                            <Eye aria-hidden="true" />
+                            {error ? "ขอ URL ดูตัวอย่างใหม่" : "ดูตัวอย่าง"}
+                        </button>
+                    )}
+                    {pending && <LoadingSkeleton layout="preview" label="กำลังเตรียมตัวอย่าง…" />}
+                </>
             )}
         </section>
     );

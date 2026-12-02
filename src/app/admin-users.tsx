@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Pencil, RefreshCw, UserRoundPlus, X } from "lucide-react";
 import { DialogClose, DialogShell } from "@/components/ui/dialog-shell";
 import { errorText, formatDate, isDenied } from "@/components/dms/model";
+import { LoadingSkeleton, UpdatingStatus } from "@/components/dms/loading";
 
 type Role = "admin" | "editor" | "viewer";
 type Department = { id: string; name: string };
@@ -21,16 +22,19 @@ type Props = {
     departments: Department[];
     onNotice: (message: string) => void;
     onInvite: () => void;
+    revision: number;
 };
 
-export function AdminUsers({ api, departments, onNotice, onInvite }: Props) {
+export function AdminUsers({ api, departments, onNotice, onInvite, revision }: Props) {
     const [users, setUsers] = useState<User[]>([]);
-    const [page, setPage] = useState<number | null>(1);
+    const [page, setPage] = useState<number | null>(null);
     const [selected, setSelected] = useState<User | null>(null);
     const [grants, setGrants] = useState<Grant[]>([]);
     const [status, setStatus] = useState<"active" | "suspended">("active");
     const [busy, setBusy] = useState(false);
-    const [loading, setLoading] = useState(false);
+    const [request, setRequest] = useState<"load" | "more" | null>("load");
+    const [hasUsers, setHasUsers] = useState(false);
+    const loading = request !== null;
     const [loadError, setLoadError] = useState("");
     const [saveError, setSaveError] = useState("");
     const serial = useRef(0),
@@ -39,25 +43,27 @@ export function AdminUsers({ api, departments, onNotice, onInvite }: Props) {
     const load = useCallback(
         async (targetPage = 1) => {
             const id = ++serial.current;
-            setLoading(true);
+            setRequest(targetPage === 1 ? "load" : "more");
             setLoadError("");
             try {
                 const response = (await api(`/users?page=${targetPage}`)) as {
                     data: { items: User[]; nextPage: number | null };
                 };
                 if (id !== serial.current) return;
+                setHasUsers(true);
                 setUsers((previous) => (targetPage === 1 ? response.data.items : [...previous, ...response.data.items]));
                 setPage(response.data.nextPage);
             } catch (error) {
                 if (id !== serial.current) return;
                 setLoadError(errorText(error));
                 if (isDenied(error)) {
+                    setHasUsers(false);
                     setUsers([]);
                     setSelected(null);
                     setPage(null);
                 }
             } finally {
-                if (id === serial.current) setLoading(false);
+                if (id === serial.current) setRequest(null);
             }
         },
         [api],
@@ -71,7 +77,7 @@ export function AdminUsers({ api, departments, onNotice, onInvite }: Props) {
             window.clearTimeout(timer);
             invalidateRequest(serial);
         };
-    }, [load]);
+    }, [load, revision]);
 
     function choose(user: User) {
         setSaveError("");
@@ -109,6 +115,7 @@ export function AdminUsers({ api, departments, onNotice, onInvite }: Props) {
                     <p>สมาชิกและสิทธิ์รายหน่วยงาน</p>
                 </div>
                 <div className="actions">
+                    <UpdatingStatus active={hasUsers && request === "load"} />
                     <button className="secondary" disabled={loading} onClick={() => void load()}>
                         <RefreshCw aria-hidden="true" /> โหลดใหม่
                     </button>
@@ -126,7 +133,9 @@ export function AdminUsers({ api, departments, onNotice, onInvite }: Props) {
                     </button>
                 </div>
             )}
-            <div className="table-box stack-table" aria-busy={loading}>
+            {loading && !hasUsers ? (
+                <LoadingSkeleton layout="table" columns={5} label="กำลังโหลดรายชื่อผู้ใช้…" />
+            ) : hasUsers && <div className="table-box stack-table" aria-busy={loading}>
                 <table>
                     <thead>
                         <tr>
@@ -171,16 +180,11 @@ export function AdminUsers({ api, departments, onNotice, onInvite }: Props) {
                         ))}
                     </tbody>
                 </table>
-                {loading && users.length === 0 && (
-                    <div className="empty" role="status">
-                        กำลังโหลดรายชื่อผู้ใช้…
-                    </div>
-                )}
-                {!loading && !loadError && users.length === 0 && <div className="empty">ยังไม่มีผู้ใช้ใน tenant นี้</div>}
-            </div>
+                {users.length === 0 && <div className="empty">ยังไม่มีผู้ใช้ใน tenant นี้</div>}
+            </div>}
             {page && (
                 <button className="secondary users-more" disabled={loading} onClick={() => void load(page)}>
-                    โหลดเพิ่ม
+                    {request === "more" ? "กำลังโหลดเพิ่ม…" : "โหลดเพิ่ม"}
                 </button>
             )}
             {selected && (

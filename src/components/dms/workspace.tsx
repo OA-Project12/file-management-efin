@@ -22,7 +22,8 @@ import { normalizeFileSearchQuery } from "@/domain/files/file-search-query";
 import { fileStatusFilters, isFileStatusFilter, type FileStatusFilter } from "@/domain/files/file-record";
 import type { Api, ApiError, Department, FileRow, Folder, Scope } from "./model";
 import { canWrite, errorText, fileName, fileSize, formatDate, isDenied, roleLabel } from "./model";
-import { LoadingRows, Notice, StatePanel } from "./common";
+import { Notice, StatePanel } from "./common";
+import { LoadingSkeleton, UpdatingStatus } from "./loading";
 import { FolderExplorer } from "./shell";
 import {
     checkOriginalUpload,
@@ -87,11 +88,13 @@ function FileKindIcon({ file }: { file: FileRow }) {
 }
 export function FilesWorkspace(props: Props) {
     const { api, scope, fileRevision, folderRevision, onFolders } = props;
-    const [items, setItems] = useState<FileRow[]>([]),
-        [folders, setFolders] = useState<Folder[]>([]),
-        [cursor, setCursor] = useState<string | null>(null);
-    const [loading, setLoading] = useState(true),
-        [error, setError] = useState(""),
+    const [results, setItems] = useState<FileRow[]>([]),
+        [folderList, setFolderList] = useState<{ key: string; items: Folder[] } | null>(null),
+        [nextCursor, setCursor] = useState<string | null>(null);
+    const [request, setRequest] = useState<"load" | "more" | null>("load"),
+        [requestKey, setRequestKey] = useState<string | null>(null),
+        [resultsKey, setResultsKey] = useState<string | null>(null),
+        [fileError, setError] = useState(""),
         [feedback, setFeedback] = useState("");
     const [applied, setApplied] = useState<Filters>(empty),
         [draft, setDraft] = useState<Filters>(empty),
@@ -110,43 +113,36 @@ export function FilesWorkspace(props: Props) {
     const checkingUpload = useRef(false);
     const [explorerOpen, setExplorerOpen] = useState(false);
     const [actionsOpen, setActionsOpen] = useState(false);
-    const [folderLoading, setFolderLoading] = useState(false),
+    const [folderBusy, setFolderLoading] = useState(false),
+        [folderKey, setFolderKey] = useState<string | null>(null),
         [folderError, setFolderError] = useState(""),
         [folderRetry, setFolderRetry] = useState(0);
-    const [fileDenied, setFileDenied] = useState(false),
+    const [deniedSearch, setDeniedSearch] = useState<string | null>(null),
         [folderDenied, setFolderDenied] = useState(false);
-    const scopeDenied = fileDenied || folderDenied;
     const serial = useRef(0),
         input = useRef<HTMLInputElement>(null);
-    const previousSearch = useRef<{ filters: Filters; departmentId: string; folderId: string; status?: FileStatusFilter } | null>(null);
     const department = props.departments.find((d) => d.id === scope.departmentId);
-    const writer = props.writeAllowed && canWrite(department) && !scopeDenied,
-        writers = props.writeAllowed ? props.departments.filter(canWrite) : [];
+    const writers = props.writeAllowed ? props.departments.filter(canWrite) : [];
     const showUploadStatuses = scope.departmentId ? props.writeAllowed && canWrite(department) : writers.length > 0;
     const statusFilter = showUploadStatuses ? status : undefined;
+    const folderScope = JSON.stringify([scope.departmentId, scope.folderId]);
+    const searchKey = JSON.stringify([folderScope, applied, statusFilter]);
+    const scopeDenied = deniedSearch === searchKey || (folderKey === folderScope && folderDenied);
+    const writer = props.writeAllowed && canWrite(department) && !scopeDenied;
+    const hasResults = requestKey === searchKey && resultsKey === searchKey;
+    const items = hasResults ? results : [];
+    const cursor = hasResults ? nextCursor : null;
+    const error = requestKey === searchKey ? fileError : "";
+    const loading = requestKey !== searchKey || request !== null;
+    const loadingMore = requestKey === searchKey && request === "more";
+    const folderLoading = Boolean(scope.departmentId) && (folderKey !== folderScope || folderBusy);
     const load = useCallback(
         async function run(next: string | null = null) {
             const id = ++serial.current;
-            setLoading(true);
+            setRequestKey(searchKey);
+            setRequest(next ? "more" : "load");
+            setResultsKey((current) => current === searchKey ? current : null);
             setError("");
-            if (!next) {
-                const previous = previousSearch.current;
-                if (
-                    previous?.filters !== applied ||
-                    previous.departmentId !== scope.departmentId ||
-                    previous.folderId !== scope.folderId ||
-                    previous.status !== statusFilter
-                ) {
-                    setItems([]);
-                }
-                previousSearch.current = {
-                    filters: applied,
-                    departmentId: scope.departmentId,
-                    folderId: scope.folderId,
-                    status: statusFilter,
-                };
-                setCursor(null);
-            }
             try {
                 const body: Record<string, unknown> = {
                     limit: 25,
@@ -162,7 +158,8 @@ export function FilesWorkspace(props: Props) {
                     nextCursor: string | null;
                 }>("/files/search", { method: "POST", body: JSON.stringify(body) });
                 if (id !== serial.current) return;
-                setFileDenied(false);
+                setDeniedSearch(null);
+                setResultsKey(searchKey);
                 setItems((previous) =>
                     next
                         ? [...previous, ...response.data.items.filter((file) => !previous.some((old) => old.id === file.id))]
@@ -178,15 +175,16 @@ export function FilesWorkspace(props: Props) {
                 }
                 setError(errorText(cause));
                 if (isDenied(cause)) {
-                    setFileDenied(true);
+                    setDeniedSearch(searchKey);
+                    setResultsKey(null);
                     setItems([]);
                     setCursor(null);
                 }
             } finally {
-                if (id === serial.current) setLoading(false);
+                if (id === serial.current) setRequest(null);
             }
         },
-        [api, scope.departmentId, scope.folderId, applied, statusFilter],
+        [api, scope.departmentId, scope.folderId, applied, statusFilter, searchKey],
     );
     async function checkUpload(file: UploadAttemptRow) {
         if (checkingUpload.current) return;
@@ -221,7 +219,7 @@ export function FilesWorkspace(props: Props) {
         const controller = new AbortController();
         if (!scope.departmentId) {
             const timer = setTimeout(() => {
-                setFolders([]);
+                setFolderList(null);
                 onFolders([]);
                 setFolderLoading(false);
                 setFolderError("");
@@ -232,8 +230,6 @@ export function FilesWorkspace(props: Props) {
         const query = new URLSearchParams({ departmentId: scope.departmentId });
         if (scope.folderId) query.set("parentFolderId", scope.folderId);
         const timer = setTimeout(() => {
-            setFolders([]);
-            onFolders([]);
             setFolderLoading(true);
             setFolderError("");
             void api<{ items: Folder[] }>(`/folders?${query}`, {
@@ -241,7 +237,7 @@ export function FilesWorkspace(props: Props) {
             })
                 .then((response) => {
                     if (active) {
-                        setFolders(response.data.items);
+                        setFolderList({ key: folderScope, items: response.data.items });
                         onFolders(response.data.items);
                         setFolderDenied(false);
                     }
@@ -250,10 +246,17 @@ export function FilesWorkspace(props: Props) {
                     if (active) {
                         setFolderError(errorText(cause));
                         setFolderDenied(isDenied(cause));
+                        if (isDenied(cause)) {
+                            setFolderList(null);
+                            onFolders([]);
+                        }
                     }
                 })
                 .finally(() => {
-                    if (active) setFolderLoading(false);
+                    if (active) {
+                        setFolderKey(folderScope);
+                        setFolderLoading(false);
+                    }
                 });
         }, 0);
         return () => {
@@ -261,7 +264,7 @@ export function FilesWorkspace(props: Props) {
             clearTimeout(timer);
             controller.abort();
         };
-    }, [api, scope.departmentId, scope.folderId, folderRevision, onFolders, folderRetry]);
+    }, [api, scope.departmentId, scope.folderId, folderScope, folderRevision, onFolders, folderRetry]);
     function apply(event?: FormEvent) {
         event?.preventDefault();
         let q: string;
@@ -317,7 +320,7 @@ export function FilesWorkspace(props: Props) {
         setApplied(next);
         setDraft((current) => ({ ...next, q: current.q }));
     }
-    const visibleFolders = applied.q || scopeDenied ? [] : folders;
+    const visibleFolders = applied.q || scopeDenied || folderList?.key !== folderScope ? [] : folderList.items;
     const active = Object.entries(applied).filter(([, value]) => Boolean(value));
     const filtersDirty = (Object.keys(empty) as (keyof Filters)[]).filter((key) => key !== "q").some((key) => draft[key] !== applied[key]);
     const filterFields = (
@@ -424,6 +427,7 @@ export function FilesWorkspace(props: Props) {
                             <Ellipsis aria-hidden="true" />
                         </button>
                     )}
+                    <UpdatingStatus active={hasResults && loading && !loadingMore && !scopeDenied} />
                     <button className="icon-button" aria-label="รีเฟรชรายการไฟล์" disabled={loading} onClick={() => void load()}>
                         <RefreshCw aria-hidden="true" />
                     </button>
@@ -637,7 +641,7 @@ export function FilesWorkspace(props: Props) {
                         สิทธิ์ของคุณอาจเปลี่ยนแล้ว โปรดเลือกตำแหน่งใหม่
                     </StatePanel>
                 )}
-                {!scopeDenied && folderError && (
+                {!scopeDenied && folderKey === folderScope && folderError && (
                     <Notice tone="danger">
                         โหลดโฟลเดอร์ไม่สำเร็จ · {folderError}
                         <button className="secondary" onClick={() => setFolderRetry((value) => value + 1)}>
@@ -645,10 +649,11 @@ export function FilesWorkspace(props: Props) {
                         </button>
                     </Notice>
                 )}
-                {!applied.q && folderLoading && (
-                    <p role="status" className="muted">
-                        กำลังโหลดโฟลเดอร์…
-                    </p>
+                {!applied.q && !scopeDenied && folderLoading && folderList?.key !== folderScope && (
+                    <section className="folder-list" aria-label="รายการโฟลเดอร์">
+                        <h2>โฟลเดอร์{scope.folderId ? "ย่อย" : "ในหน่วยงาน"}</h2>
+                        <LoadingSkeleton label="กำลังโหลดโฟลเดอร์…" layout="folders" />
+                    </section>
                 )}
                 {error && !scopeDenied && (
                     <StatePanel
@@ -666,6 +671,7 @@ export function FilesWorkspace(props: Props) {
                 {visibleFolders.length > 0 && (
                     <section className="folder-list" aria-label="รายการโฟลเดอร์">
                         <h2>โฟลเดอร์{scope.folderId ? "ย่อย" : "ในหน่วยงาน"}</h2>
+                        <UpdatingStatus active={folderLoading} />
                         <div>
                             {visibleFolders.map((folder) => (
                                 <button key={folder.id} className="folder-item" onClick={() => props.onFolder(folder)}>
@@ -677,9 +683,9 @@ export function FilesWorkspace(props: Props) {
                         </div>
                     </section>
                 )}
-                {loading && !items.length ? (
-                    <LoadingRows />
-                ) : !error && !items.length ? (
+                {loading && !hasResults && !scopeDenied ? (
+                    <LoadingSkeleton label="กำลังโหลดเอกสาร…" layout="documents" columns={7} />
+                ) : hasResults && !items.length && !scopeDenied ? (
                     <StatePanel
                         title={
                             active.length
@@ -842,13 +848,13 @@ export function FilesWorkspace(props: Props) {
                     </>
                 )}
                 <div className="pagination-footer">
-                    <p role="status" aria-live="polite">
-                        {loading ? "กำลังค้นหาไฟล์…" : `แสดง ${scopeDenied ? 0 : items.length} รายการที่โหลดแล้ว`}
+                    <p role="status">
+                        {hasResults && !scopeDenied ? `แสดง ${items.length} รายการที่โหลดแล้ว` : ""}
                         {cursor ? " · ยังมีรายการเพิ่มเติม" : ""}
                     </p>
                     {cursor && !scopeDenied && (
                         <button className="secondary load-more" disabled={loading} onClick={() => void load(cursor)}>
-                            {loading ? "กำลังโหลด…" : "โหลดไฟล์เพิ่ม"}
+                            {loadingMore ? "กำลังโหลดไฟล์เพิ่ม…" : "โหลดไฟล์เพิ่ม"}
                         </button>
                     )}
                 </div>
