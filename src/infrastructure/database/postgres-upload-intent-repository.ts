@@ -404,24 +404,32 @@ export class PostgresUploadIntentRepository implements UploadIntentRepository {
                 `select id from filesvc.files where id=$1 and tenant_id=$2 and application_id=$3 for update`,
                 [fileId, tenantId, applicationId],
             ));
-            const previous = await measureServerTiming("db_prepare", () => client.query<ScanJob>(
-                "select id,file_id,version_id,status,result_code from filesvc.malware_scan_jobs where file_id=$1 and tenant_id=$2 and application_id=$3 and kind='initial_upload'",
-                [fileId, tenantId, applicationId],
-            ));
-            if (previous.rows[0]) {
-                await measureServerTiming("db_commit", () => client.query("commit"));
-                return previous.rows[0];
-            }
-            const { rows: [source] } = await measureServerTiming("db_prepare", () => client.query<{
-                bucket_id: string; object_key: string; size_bytes: string; expires_at: Date;
-            }>(
-                `select f.bucket_id,f.object_key,f.size_bytes,ui.expires_at
-                 from filesvc.upload_intents ui join filesvc.files f on f.id=ui.file_id
-                 where f.id=$1 and f.tenant_id=$2 and f.application_id=$3 and f.department_id=any($4::uuid[])
-                   and ui.completed_at is null and ui.expires_at>now() and f.status='pending_upload'
-                 for update of ui`,
+            // Read this in a new statement after the file lock so a scan queued by a concurrent request is visible.
+            const { rows: [source] } = await measureServerTiming("db_prepare", () => client.query<
+                | { scan_job: ScanJob; expires_at: null }
+                | { scan_job: null; bucket_id: string; object_key: string; size_bytes: string; expires_at: Date }
+            >(
+                `with previous_scan as (
+                    select id,file_id,version_id,status,result_code from filesvc.malware_scan_jobs
+                    where file_id=$1 and tenant_id=$2 and application_id=$3 and kind='initial_upload'
+                 ), pending_upload as (
+                    select f.bucket_id,f.object_key,f.size_bytes,ui.expires_at
+                    from filesvc.upload_intents ui join filesvc.files f on f.id=ui.file_id
+                    where f.id=$1 and f.tenant_id=$2 and f.application_id=$3 and f.department_id=any($4::uuid[])
+                      and ui.completed_at is null and ui.expires_at>now() and f.status='pending_upload'
+                      and not exists (select 1 from previous_scan)
+                    for update of ui
+                 )
+                 select null::json as scan_job,pending_upload.* from pending_upload
+                 union all
+                 select row_to_json(previous_scan),null::text,null::text,null::bigint,null::timestamptz
+                 from previous_scan`,
                 [fileId, tenantId, applicationId, departmentIds],
             ));
+            if (source?.scan_job) {
+                await measureServerTiming("db_commit", () => client.query("commit"));
+                return source.scan_job;
+            }
             if (!source) {
                 await measureServerTiming("db_rollback", () => client.query("rollback"));
                 return false;

@@ -152,17 +152,25 @@ export async function settleStorage(
           ? "department_quota_exceeded"
           : null;
     const pending = forcePending || rejected !== null;
-    await measureServerTiming("db_quota_write", () => client.query(
-        `update filesvc.storage_allocations set state=$2,reserved_bytes=0,charged_bytes=$3::bigint,
-      object_size_bytes=$3::bigint,version_id=coalesce(version_id,$4::uuid),updated_at=now() where id=$1`,
-        [id, pending ? "release_pending" : "stored", actual.toString(), input.versionId ?? null],
+    const written = await measureServerTiming("db_quota_write", () => client.query(
+        `with settled as (
+            update filesvc.storage_allocations
+            set state=$5,reserved_bytes=0,charged_bytes=$6::bigint,object_size_bytes=$6::bigint,
+                version_id=coalesce(version_id,$7::uuid),updated_at=now()
+            where tenant_id=$1 and application_id=$2 and department_id=$3 and id=$4
+              and state='reserved' and reserved_bytes=$8::bigint
+            returning tenant_id,application_id,department_id,charged_bytes
+        )
+        update filesvc.department_storage_quotas q
+        set reserved_bytes=q.reserved_bytes-$8::bigint,used_bytes=q.used_bytes+settled.charged_bytes,
+            revision=q.revision+1,updated_at=now()
+        from settled
+        where q.tenant_id=settled.tenant_id and q.application_id=settled.application_id
+          and q.department_id=settled.department_id`,
+        [app.tenantId, app.applicationId, departmentId, id, pending ? "release_pending" : "stored", actual.toString(),
+            input.versionId ?? null, reserved.toString()],
     ));
-    await measureServerTiming("db_quota_write", () => client.query(
-        `update filesvc.department_storage_quotas set reserved_bytes=reserved_bytes-$4::bigint,
-      used_bytes=used_bytes+$5::bigint,revision=revision+1,updated_at=now()
-      where tenant_id=$1 and application_id=$2 and department_id=$3`,
-        [app.tenantId, app.applicationId, departmentId, reserved.toString(), actual.toString()],
-    ));
+    if (written.rowCount !== 1) throw new StorageQuotaError("quota_accounting_inconsistent");
     await measureServerTiming("db_quota_audit", () => recordAudit(
         app,
         {
